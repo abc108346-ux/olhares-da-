@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Critica, CategoriaTipo, SiteInteressante } from '../types';
+import { Critica, CategoriaTipo, SiteInteressante, CategoriaItem } from '../types';
 import { CriticaCard } from '../components/CriticaCard';
 import { SearchBar } from '../components/SearchBar';
 import { SitesInteressantesSection } from '../components/SitesInteressantesSection';
@@ -8,6 +8,7 @@ import { Filter, Calendar, Layers, SlidersHorizontal, RefreshCw } from 'lucide-r
 interface CriticasPageProps {
   criticas: Critica[];
   sitesInteressantes?: SiteInteressante[];
+  categorias?: CategoriaItem[];
   onSelectCritica: (slug: string) => void;
   initialCategory?: string;
 }
@@ -15,6 +16,7 @@ interface CriticasPageProps {
 export const CriticasPage: React.FC<CriticasPageProps> = ({ 
   criticas, 
   sitesInteressantes = [],
+  categorias = [],
   onSelectCritica,
   initialCategory = 'Todas'
 }) => {
@@ -112,6 +114,7 @@ export const CriticasPage: React.FC<CriticasPageProps> = ({
                 onChange={setSearchTerm}
                 selectedCategory={selectedCategory}
                 onSelectCategory={setSelectedCategory}
+                categories={categorias && categorias.length > 0 ? categorias.map(c => c.nome) : undefined}
                 resultsCount={filteredCriticas.length}
                 showResultsCount={true}
                 placeholder="Pesquisar por título, companhia, cidade, ator ou autor..."

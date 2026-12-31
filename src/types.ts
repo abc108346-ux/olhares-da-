@@ -17,14 +17,16 @@ export interface FichaTecnica {
   [key: string]: any;
 }
 
-export type CategoriaTipo = 
-  | 'Teatro'
-  | 'Dança'
-  | 'Performance'
-  | 'Circo'
-  | 'Ópera'
-  | 'Festival'
-  | 'Outros';
+export interface CategoriaItem {
+  id: string;
+  nome: string;
+  descricao?: string;
+  ordem?: number;
+  criadoEm?: string;
+  atualizadoEm?: string;
+}
+
+export type CategoriaTipo = string;
 
 export interface Critica {
   id: string;

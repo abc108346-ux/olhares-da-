@@ -29,7 +29,7 @@ import {
   browserSessionPersistence,
   User 
 } from 'firebase/auth';
-import { Critica, UserProfile, Pagina, HomeSettings, SiteStats, SiteInteressante, PremioOlhares } from '../types';
+import { Critica, UserProfile, Pagina, HomeSettings, SiteStats, SiteInteressante, PremioOlhares, CategoriaItem } from '../types';
 import { INITIAL_CRITICAS } from '../data/initialCriticas';
 
 import firebaseConfigJson from '../../firebase-applet-config.json';
@@ -41,6 +41,7 @@ const ADMIN_SESSION_KEY = 'olhares_da_cena_admin_session';
 const SITE_STATS_STORAGE_KEY = 'olhares_da_cena_site_stats';
 const SITES_INTERESSANTES_STORAGE_KEY = 'olhares_da_cena_sites_interessantes';
 const PREMIOS_OLHARES_STORAGE_KEY = 'olhares_da_cena_premios_olhares';
+const CATEGORIAS_STORAGE_KEY = 'olhares_da_cena_categorias';
 
 const viteEnv = (import.meta as any).env || {};
 
@@ -100,8 +101,12 @@ export interface FirestoreErrorInfo {
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  if (errMsg.includes('Quota exceeded') || (error as any)?.code === 'resource-exhausted') {
+    setFirestoreQuotaExceeded(true);
+  }
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: errMsg,
     authInfo: {
       userId: auth?.currentUser?.uid,
       email: auth?.currentUser?.email,
@@ -119,6 +124,28 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   console.warn('Firestore Operation Info: ', JSON.stringify(errInfo));
   return errInfo;
 }
+
+let quotaExceededState = false;
+
+export const isFirestoreQuotaExceeded = (): boolean => {
+  if (quotaExceededState) return true;
+  try {
+    return sessionStorage.getItem('olhares_quota_exceeded') === 'true';
+  } catch {
+    return false;
+  }
+};
+
+export const setFirestoreQuotaExceeded = (exceeded: boolean) => {
+  quotaExceededState = exceeded;
+  try {
+    if (exceeded) {
+      sessionStorage.setItem('olhares_quota_exceeded', 'true');
+    } else {
+      sessionStorage.removeItem('olhares_quota_exceeded');
+    }
+  } catch {}
+};
 
 // Local Cache Helpers
 export const getLocalCriticas = (): Critica[] => {
@@ -144,10 +171,51 @@ export const setLocalCriticas = (items: Critica[]) => {
   }
 };
 
+// Cache TTL constants (reduces Firestore reads by >90% for public visitors)
+export const CRITICAS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache for readers
+export const STATIC_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes for pages, awards, categories
+
+export const isCacheFresh = (timestampKey: string, ttlMs: number): boolean => {
+  try {
+    const last = localStorage.getItem(timestampKey);
+    if (!last) return false;
+    const time = parseInt(last, 10);
+    return Date.now() - time < ttlMs;
+  } catch {
+    return false;
+  }
+};
+
+export const markCacheFetched = (timestampKey: string) => {
+  try {
+    localStorage.setItem(timestampKey, Date.now().toString());
+  } catch {}
+};
+
+export const invalidateCacheKey = (timestampKey: string) => {
+  try {
+    localStorage.removeItem(timestampKey);
+  } catch {}
+};
+
 /**
- * Real-time listener for critiques collection
+ * Real-time listener or cached fetch for critiques collection
  */
-export const subscribeToCriticas = (callback: (criticas: Critica[]) => void) => {
+export const subscribeToCriticas = (callback: (criticas: Critica[]) => void, forceLive = false) => {
+  const local = getLocalCriticas();
+
+  // If quota was already exceeded, avoid hammering Firestore with failing requests
+  if (isFirestoreQuotaExceeded()) {
+    callback(local);
+    return () => {};
+  }
+
+  // If not in forced live mode (admin) and cache is fresh, deliver local cached critiques (0 reads)
+  if (!forceLive && local.length > 0 && isCacheFresh('olhares_criticas_ts', CRITICAS_CACHE_TTL_MS)) {
+    callback(local);
+    return () => {};
+  }
+
   try {
     const criticasRef = collection(db, 'criticas');
     return onSnapshot(criticasRef, (snapshot) => {
@@ -160,9 +228,12 @@ export const subscribeToCriticas = (callback: (criticas: Critica[]) => void) => 
       });
       items.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
       setLocalCriticas(items);
+      markCacheFetched('olhares_criticas_ts');
       callback(items);
     }, (error) => {
-      if ((error as any)?.code !== 'unavailable') {
+      if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
+        setFirestoreQuotaExceeded(true);
+      } else if ((error as any)?.code !== 'unavailable') {
         console.warn('Real-time criticas snapshot error:', error);
       }
       callback(getLocalCriticas());
@@ -175,9 +246,21 @@ export const subscribeToCriticas = (callback: (criticas: Critica[]) => void) => 
 };
 
 /**
- * Real-time listener for paginas collection
+ * Real-time listener or cached fetch for paginas collection
  */
-export const subscribeToPaginas = (callback: (paginas: Pagina[]) => void) => {
+export const subscribeToPaginas = (callback: (paginas: Pagina[]) => void, forceLive = false) => {
+  const local = getLocalPaginas();
+
+  if (isFirestoreQuotaExceeded()) {
+    callback(local);
+    return () => {};
+  }
+
+  if (!forceLive && local.length > 0 && isCacheFresh('olhares_paginas_ts', STATIC_CACHE_TTL_MS)) {
+    callback(local);
+    return () => {};
+  }
+
   try {
     const paginasRef = collection(db, 'paginas');
     return onSnapshot(paginasRef, (snapshot) => {
@@ -187,12 +270,15 @@ export const subscribeToPaginas = (callback: (paginas: Pagina[]) => void) => {
           items.push({ ...(d.data() as Pagina), id: d.id });
         });
         setLocalPaginas(items);
+        markCacheFetched('olhares_paginas_ts');
         callback(items);
       } else {
         callback(getLocalPaginas());
       }
     }, (error) => {
-      if ((error as any)?.code !== 'unavailable') {
+      if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
+        setFirestoreQuotaExceeded(true);
+      } else if ((error as any)?.code !== 'unavailable') {
         console.warn('Real-time paginas snapshot error:', error);
       }
       callback(getLocalPaginas());
@@ -207,7 +293,21 @@ export const subscribeToPaginas = (callback: (paginas: Pagina[]) => void) => {
 /**
  * Fetch all critiques with sorting and optional published filter.
  */
-export const fetchAllCriticas = async (onlyPublished = true): Promise<Critica[]> => {
+export const fetchAllCriticas = async (onlyPublished = true, forceRefresh = false): Promise<Critica[]> => {
+  const local = getLocalCriticas();
+
+  // If cached and fresh, serve directly from cache (0 reads)
+  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_criticas_ts', CRITICAS_CACHE_TTL_MS)) {
+    local.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
+    return onlyPublished ? local.filter(c => c.publicada) : local;
+  }
+
+  // If quota is exceeded, do not hit Firestore
+  if (isFirestoreQuotaExceeded()) {
+    local.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
+    return onlyPublished ? local.filter(c => c.publicada) : local;
+  }
+
   try {
     const criticasRef = collection(db, 'criticas');
     const snapshot = await getDocs(criticasRef);
@@ -227,18 +327,21 @@ export const fetchAllCriticas = async (onlyPublished = true): Promise<Critica[]>
       
       // Update local cache
       setLocalCriticas(items);
+      markCacheFetched('olhares_criticas_ts');
       
       if (onlyPublished) {
         return items.filter(c => c.publicada);
       }
       return items;
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     console.warn('Firestore fetch error, falling back to local storage:', err);
   }
 
   // Fallback to local storage / initial state
-  const local = getLocalCriticas();
   local.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
   if (onlyPublished) {
     return local.filter(c => c.publicada);
@@ -248,8 +351,19 @@ export const fetchAllCriticas = async (onlyPublished = true): Promise<Critica[]>
 
 /**
  * Fetch a single critique by its friendly slug.
+ * Checks local cache first to avoid Firestore reads whenever possible.
  */
 export const fetchCriticaBySlug = async (slug: string): Promise<Critica | null> => {
+  const local = getLocalCriticas();
+  const cached = local.find(c => c.slug === slug);
+  if (cached) {
+    return cached; // 0 reads
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return null;
+  }
+
   try {
     const criticasRef = collection(db, 'criticas');
     const q = query(criticasRef, where('slug', '==', slug));
@@ -262,11 +376,13 @@ export const fetchCriticaBySlug = async (slug: string): Promise<Critica | null> 
         id: snapshot.docs[0].id,
       };
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     console.warn('Firestore slug lookup fallback to local:', err);
   }
 
-  const local = getLocalCriticas();
   const found = local.find(c => c.slug === slug);
   return found || null;
 };
@@ -367,7 +483,17 @@ export const setLocalPaginas = (items: Pagina[]) => {
   }
 };
 
-export const fetchAllPaginas = async (onlyPublished = true): Promise<Pagina[]> => {
+export const fetchAllPaginas = async (onlyPublished = true, forceRefresh = false): Promise<Pagina[]> => {
+  const local = getLocalPaginas();
+
+  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_paginas_ts', STATIC_CACHE_TTL_MS)) {
+    return onlyPublished ? local.filter(p => p.publicada) : local;
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return onlyPublished ? local.filter(p => p.publicada) : local;
+  }
+
   try {
     const paginasRef = collection(db, 'paginas');
     const snapshot = await getDocs(paginasRef);
@@ -378,17 +504,20 @@ export const fetchAllPaginas = async (onlyPublished = true): Promise<Pagina[]> =
         items.push({ ...d.data(), id: d.id } as Pagina);
       });
       setLocalPaginas(items);
+      markCacheFetched('olhares_paginas_ts');
       
       if (onlyPublished) {
         return items.filter(p => p.publicada);
       }
       return items;
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     console.warn('Firestore fetch paginas error, fallback local:', err);
   }
   
-  const local = getLocalPaginas();
   if (onlyPublished) {
     return local.filter(p => p.publicada);
   }
@@ -439,22 +568,56 @@ export const deletePaginaFromDb = async (id: string): Promise<boolean> => {
 // HOME SETTINGS
 // ==========================================
 
-export const getHomeSettings = async (): Promise<HomeSettings | null> => {
+const HOME_SETTINGS_STORAGE_KEY = 'olhares_da_cena_home_settings';
+
+export const getLocalHomeSettings = (): HomeSettings | null => {
+  try {
+    const cached = localStorage.getItem(HOME_SETTINGS_STORAGE_KEY);
+    return cached ? JSON.parse(cached) : null;
+  } catch {
+    return null;
+  }
+};
+
+export const setLocalHomeSettings = (settings: HomeSettings) => {
+  try {
+    localStorage.setItem(HOME_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {}
+};
+
+export const getHomeSettings = async (forceRefresh = false): Promise<HomeSettings | null> => {
+  const local = getLocalHomeSettings();
+  if (!forceRefresh && local && isCacheFresh('olhares_home_settings_ts', STATIC_CACHE_TTL_MS)) {
+    return local; // 0 reads
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return local;
+  }
+
   try {
     const docRef = doc(db, 'settings', 'home');
     const snapshot = await getDoc(docRef);
     if (snapshot.exists()) {
-      return snapshot.data() as HomeSettings;
+      const data = snapshot.data() as HomeSettings;
+      setLocalHomeSettings(data);
+      markCacheFetched('olhares_home_settings_ts');
+      return data;
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     if ((err as any)?.code !== 'unavailable') {
       console.warn('Could not fetch home settings from Firestore:', err);
     }
   }
-  return null;
+  return local;
 };
 
 export const saveHomeSettings = async (settings: HomeSettings): Promise<boolean> => {
+  setLocalHomeSettings(settings);
+  markCacheFetched('olhares_home_settings_ts');
   try {
     const docRef = doc(db, 'settings', 'home');
     await setDoc(docRef, settings, { merge: true });
@@ -535,11 +698,18 @@ export const setLocalSiteStats = (stats: SiteStats) => {
   }
 };
 
+let lastStatsFetchTimestamp = 0;
+const STATS_FETCH_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes cooldown to prevent read spikes
+
 /**
  * Fetch current site stats once from Firestore (read-only, does NOT increment)
- * Deduplicates in-flight calls so multiple components loading simultaneously don't make duplicate queries.
+ * Deduplicates in-flight calls and applies cooldown so multiple components loading simultaneously don't make duplicate queries.
  */
 export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteStats> => {
+  if (!forceRefresh && (Date.now() - lastStatsFetchTimestamp < STATS_FETCH_COOLDOWN_MS)) {
+    return getLocalSiteStats();
+  }
+
   if (!forceRefresh && inflightStatsPromise) {
     return inflightStatsPromise;
   }
@@ -548,6 +718,7 @@ export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteS
     try {
       const docRef = doc(db, 'settings', 'stats');
       const snapshot = await getDoc(docRef);
+      lastStatsFetchTimestamp = Date.now();
       if (snapshot.exists()) {
         const data = snapshot.data();
         let totalViews = typeof data.totalViews === 'number' ? data.totalViews : 50;
@@ -575,7 +746,10 @@ export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteS
         setLocalSiteStats(initial);
         return initial;
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+        setFirestoreQuotaExceeded(true);
+      }
       console.warn('Firestore fetch site stats fallback to local:', err);
     }
     return getLocalSiteStats();
@@ -628,7 +802,9 @@ export const subscribeToSiteStats = (callback: (stats: SiteStats) => void) => {
         callback(getLocalSiteStats());
       }
     }, (error) => {
-      if ((error as any)?.code !== 'unavailable') {
+      if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
+        setFirestoreQuotaExceeded(true);
+      } else if ((error as any)?.code !== 'unavailable') {
         console.warn('Real-time stats snapshot error:', error);
       }
       callback(getLocalSiteStats());
@@ -648,10 +824,10 @@ export const registerDeviceVisitOnce = async (): Promise<number> => {
   const deviceId = getOrCreateDeviceId();
   const alreadyCounted = isCurrentDeviceAlreadyCounted();
 
-  // If this device was already counted on this browser, DO NOT increment. Simply return current stats.
+  // If this device was already counted on this browser, DO NOT increment or make network reads. Simply return current local stats.
   if (alreadyCounted) {
-    const current = await getSiteStats();
-    return current.totalViews;
+    const local = getLocalSiteStats();
+    return local.totalViews;
   }
 
   // Mark device as counted in persistent localStorage immediately
@@ -839,7 +1015,17 @@ export const setLocalSitesInteressantes = (items: SiteInteressante[]) => {
   }
 };
 
-export const fetchSitesInteressantes = async (onlyActive = true): Promise<SiteInteressante[]> => {
+export const fetchSitesInteressantes = async (onlyActive = true, forceRefresh = false): Promise<SiteInteressante[]> => {
+  const local = getLocalSitesInteressantes();
+
+  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_sites_ts', STATIC_CACHE_TTL_MS)) {
+    return onlyActive ? local.filter(s => s.ativo) : local;
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return onlyActive ? local.filter(s => s.ativo) : local;
+  }
+
   try {
     const sitesRef = collection(db, 'sites_interessantes');
     const q = onlyActive 
@@ -853,12 +1039,15 @@ export const fetchSitesInteressantes = async (onlyActive = true): Promise<SiteIn
     // Sort by order ascending
     list.sort((a, b) => (a.ordem ?? 0) - (b.ordem ?? 0));
     setLocalSitesInteressantes(list);
+    markCacheFetched('olhares_sites_ts');
     return list;
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     if ((err as any)?.code !== 'unavailable') {
       console.warn('Could not fetch sites_interessantes from Firestore, using local cache:', err);
     }
-    const local = getLocalSitesInteressantes();
     if (onlyActive) {
       return local.filter(s => s.ativo);
     }
@@ -885,8 +1074,22 @@ export const getFaviconFromUrl = (rawUrl: string): string => {
 
 export const subscribeToSitesInteressantes = (
   callback: (sites: SiteInteressante[]) => void,
-  onlyActive = false
+  onlyActive = false,
+  forceLive = false
 ): (() => void) => {
+  const local = getLocalSitesInteressantes();
+  const filteredLocal = onlyActive ? local.filter(s => s.ativo) : local;
+
+  if (isFirestoreQuotaExceeded()) {
+    callback(filteredLocal);
+    return () => {};
+  }
+
+  if (!forceLive && local.length > 0 && isCacheFresh('olhares_sites_ts', STATIC_CACHE_TTL_MS)) {
+    callback(filteredLocal);
+    return () => {};
+  }
+
   try {
     const sitesRef = collection(db, 'sites_interessantes');
     const q = onlyActive 
@@ -909,19 +1112,24 @@ export const subscribeToSitesInteressantes = (
         });
         list.sort((a, b) => (a.ordem ?? 0) - (b.ordem ?? 0));
         setLocalSitesInteressantes(list);
+        markCacheFetched('olhares_sites_ts');
         callback(list);
       },
       (error) => {
-        console.warn('Firestore onSnapshot error on sites_interessantes:', error);
-        const local = getLocalSitesInteressantes();
-        callback(onlyActive ? local.filter(s => s.ativo) : local);
+        if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
+          setFirestoreQuotaExceeded(true);
+        } else if ((error as any)?.code !== 'unavailable') {
+          console.warn('Firestore onSnapshot error on sites_interessantes:', error);
+        }
+        const currentLocal = getLocalSitesInteressantes();
+        callback(onlyActive ? currentLocal.filter(s => s.ativo) : currentLocal);
       }
     );
     return unsubscribe;
   } catch (err) {
     console.warn('Could not establish real-time subscription for sites_interessantes:', err);
-    const local = getLocalSitesInteressantes();
-    callback(onlyActive ? local.filter(s => s.ativo) : local);
+    const currentLocal = getLocalSitesInteressantes();
+    callback(onlyActive ? currentLocal.filter(s => s.ativo) : currentLocal);
     return () => {};
   }
 };
@@ -1039,7 +1247,17 @@ export const setLocalPremiosOlhares = (items: PremioOlhares[]) => {
   }
 };
 
-export const fetchPremiosOlhares = async (): Promise<PremioOlhares[]> => {
+export const fetchPremiosOlhares = async (forceRefresh = false): Promise<PremioOlhares[]> => {
+  const local = getLocalPremiosOlhares();
+
+  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_premios_ts', STATIC_CACHE_TTL_MS)) {
+    return local; // 0 reads
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return local;
+  }
+
   try {
     const premiosRef = collection(db, 'premios_olhares');
     const snapshot = await getDocs(premiosRef);
@@ -1052,6 +1270,7 @@ export const fetchPremiosOlhares = async (): Promise<PremioOlhares[]> => {
 
       list.sort((a, b) => a.ordem - b.ordem);
       setLocalPremiosOlhares(list);
+      markCacheFetched('olhares_premios_ts');
       return list;
     } else {
       // Initialize 15 empty award slots in Firestore
@@ -1064,18 +1283,35 @@ export const fetchPremiosOlhares = async (): Promise<PremioOlhares[]> => {
         }
       }
       setLocalPremiosOlhares(initial);
+      markCacheFetched('olhares_premios_ts');
       return initial;
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     console.warn('Firestore fetch premios_olhares error, fallback to local storage:', err);
   }
 
-  return getLocalPremiosOlhares();
+  return local;
 };
 
 export const subscribeToPremiosOlhares = (
-  callback: (premios: PremioOlhares[]) => void
+  callback: (premios: PremioOlhares[]) => void,
+  forceLive = false
 ): (() => void) => {
+  const local = getLocalPremiosOlhares();
+
+  if (isFirestoreQuotaExceeded()) {
+    callback(local);
+    return () => {};
+  }
+
+  if (!forceLive && local.length > 0 && isCacheFresh('olhares_premios_ts', STATIC_CACHE_TTL_MS)) {
+    callback(local);
+    return () => {};
+  }
+
   try {
     const premiosRef = collection(db, 'premios_olhares');
     const unsubscribe = onSnapshot(
@@ -1088,13 +1324,18 @@ export const subscribeToPremiosOlhares = (
           });
           list.sort((a, b) => a.ordem - b.ordem);
           setLocalPremiosOlhares(list);
+          markCacheFetched('olhares_premios_ts');
           callback(list);
         } else {
           callback(getLocalPremiosOlhares());
         }
       },
       (error) => {
-        console.warn('Firestore onSnapshot error on premios_olhares:', error);
+        if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
+          setFirestoreQuotaExceeded(true);
+        } else if ((error as any)?.code !== 'unavailable') {
+          console.warn('Firestore onSnapshot error on premios_olhares:', error);
+        }
         callback(getLocalPremiosOlhares());
       }
     );
@@ -1227,5 +1468,209 @@ export const saveAllPremiosOlharesToDb = async (premios: PremioOlhares[]): Promi
   }
 
   return sanitized;
+};
+
+// ==========================================
+// CATEGORIAS EDITORIAIS
+// ==========================================
+
+export const CATEGORIAS_PADRAO_ITEMS: CategoriaItem[] = [
+  { id: 'teatro', nome: 'Teatro', descricao: 'Espetáculos teatrais, dramaturgia e encenações cênicas', ordem: 1 },
+  { id: 'danca', nome: 'Dança', descricao: 'Espetáculos de dança contemporânea, clássica e performances corporais', ordem: 2 },
+  { id: 'performance', nome: 'Performance', descricao: 'Ações performáticas, intervenções urbanas e arte de ação', ordem: 3 },
+  { id: 'circo', nome: 'Circo', descricao: 'Linguagem circense contemporânea e tradicional', ordem: 4 },
+  { id: 'opera', nome: 'Ópera', descricao: 'Produções líricas, óperas e teatro musical erudito', ordem: 5 },
+  { id: 'festival', nome: 'Festival', descricao: 'Coberturas de festivais e mostras nacionais e internacionais', ordem: 6 },
+  { id: 'outros', nome: 'Outros', descricao: 'Outras manifestações e linguagens híbridas da cena', ordem: 7 },
+];
+
+export const getLocalCategorias = (): CategoriaItem[] => {
+  try {
+    const cached = localStorage.getItem(CATEGORIAS_STORAGE_KEY);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+      }
+    }
+  } catch (e) {
+    console.warn('Could not read categorias from localStorage:', e);
+  }
+  return CATEGORIAS_PADRAO_ITEMS;
+};
+
+export const setLocalCategorias = (items: CategoriaItem[]) => {
+  try {
+    localStorage.setItem(CATEGORIAS_STORAGE_KEY, JSON.stringify(items));
+  } catch (e) {
+    console.warn('Could not save categorias to localStorage:', e);
+  }
+};
+
+export const fetchCategorias = async (forceRefresh = false): Promise<CategoriaItem[]> => {
+  const local = getLocalCategorias();
+
+  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_categorias_ts', STATIC_CACHE_TTL_MS)) {
+    return local; // 0 reads
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return local;
+  }
+
+  try {
+    const catRef = collection(db, 'categorias');
+    const snapshot = await getDocs(catRef);
+
+    if (!snapshot.empty) {
+      const list: CategoriaItem[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        list.push({
+          id: docSnap.id,
+          nome: data.nome || docSnap.id,
+          descricao: data.descricao || '',
+          ordem: typeof data.ordem === 'number' ? data.ordem : 99,
+          criadoEm: data.criadoEm || '',
+          atualizadoEm: data.atualizadoEm || '',
+        });
+      });
+
+      list.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+      setLocalCategorias(list);
+      markCacheFetched('olhares_categorias_ts');
+      return list;
+    } else {
+      // Seed initial default categories into Firestore
+      const initial = CATEGORIAS_PADRAO_ITEMS;
+      for (const item of initial) {
+        try {
+          await setDoc(doc(db, 'categorias', item.id), item);
+        } catch {
+          // ignore transient seed error
+        }
+      }
+      setLocalCategorias(initial);
+      markCacheFetched('olhares_categorias_ts');
+      return initial;
+    }
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
+    console.warn('Firestore fetch categorias error, fallback to local:', err);
+  }
+  return local;
+};
+
+export const subscribeToCategorias = (
+  callback: (categorias: CategoriaItem[]) => void,
+  forceLive = false
+): (() => void) => {
+  const local = getLocalCategorias();
+
+  if (isFirestoreQuotaExceeded()) {
+    callback(local);
+    return () => {};
+  }
+
+  if (!forceLive && local.length > 0 && isCacheFresh('olhares_categorias_ts', STATIC_CACHE_TTL_MS)) {
+    callback(local);
+    return () => {};
+  }
+
+  try {
+    const catRef = collection(db, 'categorias');
+    const unsubscribe = onSnapshot(
+      catRef,
+      (snapshot) => {
+        if (!snapshot.empty) {
+          const list: CategoriaItem[] = [];
+          snapshot.forEach((docSnap) => {
+            const data = docSnap.data();
+            list.push({
+              id: docSnap.id,
+              nome: data.nome || docSnap.id,
+              descricao: data.descricao || '',
+              ordem: typeof data.ordem === 'number' ? data.ordem : 99,
+              criadoEm: data.criadoEm || '',
+              atualizadoEm: data.atualizadoEm || '',
+            });
+          });
+          list.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+          setLocalCategorias(list);
+          markCacheFetched('olhares_categorias_ts');
+          callback(list);
+        } else {
+          // Fallback or seed
+          fetchCategorias().then(items => callback(items));
+        }
+      },
+      (error) => {
+        if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
+          setFirestoreQuotaExceeded(true);
+        } else if ((error as any)?.code !== 'unavailable') {
+          console.warn('Firestore onSnapshot error on categorias:', error);
+        }
+        callback(getLocalCategorias());
+      }
+    );
+    return unsubscribe;
+  } catch (err) {
+    console.warn('Could not establish subscription for categorias:', err);
+    callback(getLocalCategorias());
+    return () => {};
+  }
+};
+
+export const saveCategoriaToDb = async (cat: Partial<CategoriaItem> & { nome: string }): Promise<CategoriaItem> => {
+  const nomeTrimmed = cat.nome.trim();
+  const slug = (cat.id || nomeTrimmed.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')) || `cat-${Date.now()}`;
+  
+  const finalCat: CategoriaItem = {
+    id: slug,
+    nome: nomeTrimmed,
+    descricao: (cat.descricao || '').trim(),
+    ordem: typeof cat.ordem === 'number' ? cat.ordem : 99,
+    criadoEm: cat.criadoEm || new Date().toISOString(),
+    atualizadoEm: new Date().toISOString(),
+  };
+
+  // Update local cache
+  const local = getLocalCategorias();
+  const existingIdx = local.findIndex(c => c.id === finalCat.id || c.nome.toLowerCase() === finalCat.nome.toLowerCase());
+  if (existingIdx >= 0) {
+    local[existingIdx] = finalCat;
+  } else {
+    local.push(finalCat);
+  }
+  local.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+  setLocalCategorias(local);
+
+  // Persist to Firestore
+  try {
+    const docRef = doc(db, 'categorias', finalCat.id);
+    await setDoc(docRef, finalCat, { merge: true });
+    console.log(`Categoria ${finalCat.id} salva com sucesso no Firestore.`);
+  } catch (err) {
+    console.warn('Could not save categoria to Firestore, kept local copy:', err);
+  }
+
+  return finalCat;
+};
+
+export const deleteCategoriaFromDb = async (id: string): Promise<boolean> => {
+  const local = getLocalCategorias().filter(c => c.id !== id);
+  setLocalCategorias(local);
+
+  try {
+    const docRef = doc(db, 'categorias', id);
+    await deleteDoc(docRef);
+    console.log(`Categoria ${id} excluída com sucesso do Firestore.`);
+    return true;
+  } catch (err) {
+    console.warn('Could not delete categoria from Firestore, removed from local:', err);
+    return true;
+  }
 };
 

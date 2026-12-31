@@ -3,6 +3,7 @@ import {
   Critica, 
   UserProfile, 
   CategoriaTipo, 
+  CategoriaItem,
   FichaTecnica as FichaTecnicaType,
   Pagina,
   SiteStats,
@@ -20,6 +21,9 @@ import {
   saveAllPremiosOlharesToDb,
   deletePremioOlharesFromDb,
   getLocalPremiosOlhares,
+  saveCategoriaToDb,
+  deleteCategoriaFromDb,
+  CATEGORIAS_PADRAO_ITEMS,
   seedDatabaseIfEmpty, 
   getHomeSettings,
   saveHomeSettings,
@@ -27,7 +31,8 @@ import {
   getSiteStats,
   getLocalSiteStats,
   updateSiteTotalViews,
-  logoutAdminUser
+  logoutAdminUser,
+  isFirestoreQuotaExceeded
 } from '../services/firebase';
 import { Logo } from '../components/Logo';
 import { RichTextEditor } from '../components/RichTextEditor';
@@ -75,10 +80,12 @@ interface AdminDashboardPageProps {
   paginas?: Pagina[];
   sitesInteressantes?: SiteInteressante[];
   premiosOlhares?: PremioOlhares[];
+  categorias?: CategoriaItem[];
   onCriticasChange: (criticas: Critica[]) => void;
   onPaginasChange?: (paginas: Pagina[]) => void;
   onSitesChange?: (sites: SiteInteressante[]) => void;
   onPremiosChange?: (premios: PremioOlhares[]) => void;
+  onCategoriasChange?: (categorias: CategoriaItem[]) => void;
   onNavigate: (path: string) => void;
   onSelectCritica: (slug: string) => void;
 }
@@ -111,10 +118,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   paginas = [],
   sitesInteressantes = [],
   premiosOlhares = [],
+  categorias = [],
   onCriticasChange,
   onPaginasChange,
   onSitesChange,
   onPremiosChange,
+  onCategoriasChange,
   onNavigate,
   onSelectCritica,
 }) => {
@@ -286,6 +295,110 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setTimeout(() => setNotification(null), 4000);
   };
 
+  // Category management states & memos
+  const [categoriaFormOpen, setCategoriaFormOpen] = useState(false);
+  const [editingCategoriaId, setEditingCategoriaId] = useState<string | null>(null);
+  const [categoriaFormData, setCategoriaFormData] = useState({
+    nome: '',
+    descricao: '',
+    ordem: 1,
+  });
+  const [savingCategoria, setSavingCategoria] = useState(false);
+  const [categoriaDeleteModal, setCategoriaDeleteModal] = useState<{ id: string; nome: string; count: number } | null>(null);
+
+  const categoriasList: CategoriaItem[] = useMemo(() => {
+    if (categorias && categorias.length > 0) {
+      return [...categorias].sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+    }
+    return CATEGORIAS_PADRAO_ITEMS;
+  }, [categorias]);
+
+  const activeCategoryNames = useMemo(() => {
+    const list = categoriasList.map(c => c.nome);
+    if (formData?.categoria && !list.includes(formData.categoria)) {
+      return [...list, formData.categoria];
+    }
+    return list;
+  }, [categoriasList, formData?.categoria]);
+
+  const handleOpenNewCategoria = () => {
+    setEditingCategoriaId(null);
+    setCategoriaFormData({
+      nome: '',
+      descricao: '',
+      ordem: (categoriasList.length || 0) + 1,
+    });
+    setCategoriaFormOpen(true);
+  };
+
+  const handleEditCategoria = (cat: CategoriaItem) => {
+    setEditingCategoriaId(cat.id);
+    setCategoriaFormData({
+      nome: cat.nome,
+      descricao: cat.descricao || '',
+      ordem: cat.ordem ?? 1,
+    });
+    setCategoriaFormOpen(true);
+  };
+
+  const handleSaveCategoria = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nome = categoriaFormData.nome.trim();
+    if (!nome) return;
+
+    setSavingCategoria(true);
+    try {
+      const saved = await saveCategoriaToDb({
+        id: editingCategoriaId || undefined,
+        nome,
+        descricao: categoriaFormData.descricao.trim(),
+        ordem: Number(categoriaFormData.ordem) || 1,
+      });
+
+      const updated = [...categoriasList];
+      const idx = updated.findIndex(c => c.id === saved.id);
+      if (idx >= 0) {
+        updated[idx] = saved;
+      } else {
+        updated.push(saved);
+      }
+      updated.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+
+      if (onCategoriasChange) {
+        onCategoriasChange(updated);
+      }
+
+      showNotification(
+        editingCategoriaId ? 'Categoria atualizada com sucesso!' : 'Nova categoria criada com sucesso!',
+        'success'
+      );
+      setCategoriaFormOpen(false);
+      setEditingCategoriaId(null);
+    } catch (err) {
+      console.error('Erro ao salvar categoria:', err);
+      showNotification('Erro ao salvar categoria', 'error');
+    } finally {
+      setSavingCategoria(false);
+    }
+  };
+
+  const handleConfirmDeleteCategoria = async () => {
+    if (!categoriaDeleteModal) return;
+    const catId = categoriaDeleteModal.id;
+    try {
+      await deleteCategoriaFromDb(catId);
+      const updated = categoriasList.filter(c => c.id !== catId);
+      if (onCategoriasChange) {
+        onCategoriasChange(updated);
+      }
+      showNotification(`Categoria "${categoriaDeleteModal.nome}" excluída com sucesso`, 'success');
+      setCategoriaDeleteModal(null);
+    } catch (err) {
+      console.error('Erro ao excluir categoria:', err);
+      showNotification('Erro ao excluir categoria', 'error');
+    }
+  };
+
   // Dashboard Metrics
   const stats = useMemo(() => {
     const total = criticas.length;
@@ -301,9 +414,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       drafts,
       lastPublishedDate: lastPublished ? formatDateBr(lastPublished.dataPublicacao) : 'Nenhuma',
       lastPublishedTitle: lastPublished?.titulo || '—',
-      totalCategories: uniqueCategories || CATEGORIAS_PADRAO.length,
+      totalCategories: uniqueCategories || categoriasList.length,
     };
-  }, [criticas]);
+  }, [criticas, categoriasList]);
 
   // Filtered list for table
   const tableCriticas = useMemo(() => {
@@ -583,9 +696,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       }
       onCriticasChange(updatedList);
 
-      const msg = editingCriticaId 
-        ? 'Crítica atualizada com sucesso!' 
-        : (asDraft ? 'Rascunho salvo com sucesso!' : 'Crítica criada com sucesso!');
+      const quotaWarning = isFirestoreQuotaExceeded();
+      const msg = quotaWarning
+        ? (editingCriticaId 
+            ? 'Crítica atualizada no banco! (Nota: Cota de leitura diária atingida; novos visitantes carregarão a crítica após o reset diário ou upgrade).' 
+            : 'Crítica criada e salva no banco! (Nota: Cota de leitura diária atingida; novos visitantes carregarão a crítica após o reset diário ou upgrade).')
+        : (editingCriticaId 
+            ? 'Crítica atualizada com sucesso!' 
+            : (asDraft ? 'Rascunho salvo com sucesso!' : 'Crítica criada com sucesso!'));
       
       setSaveSuccessMessage(msg);
       showNotification(msg, 'success');
@@ -1216,6 +1334,30 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               </div>
             )}
 
+            {/* Quota Exceeded Informational Banner */}
+            {isFirestoreQuotaExceeded() && (
+              <div className="mb-6 p-4 sm:p-5 bg-amber-950/40 border border-amber-600/70 text-amber-200 text-xs shadow-xl space-y-2.5">
+                <div className="flex items-center gap-2 font-bold uppercase tracking-wider text-amber-300">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Aviso: Limite Diário de Leituras Gratuitas do Firestore Atingido</span>
+                </div>
+                <p className="text-amber-200/90 leading-relaxed font-sans text-xs">
+                  O banco de dados atingiu a cota diária de 50.000 leituras gratuitas do plano Spark. Suas publicações continuam sendo salvas com sucesso no banco de dados, mas novos navegadores ou visitantes sem cache verão a listagem vazia até a cota ser renovada automaticamente à meia-noite (00:00 PT / 05:00 de Brasília) ou até a ativação do plano Blaze no console do Firebase.
+                </p>
+                <div className="pt-1">
+                  <a 
+                    href="https://console.firebase.google.com/project/olhares-e28d7/firestore/databases/ai-studio-olharesdacena-26028441-3228-4d24-b28c-8596020c22ad/data?openUpgradeDialog=true" 
+                    target="_blank" 
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 font-bold underline text-amber-300 hover:text-white"
+                  >
+                    <span>Abrir console do Firebase para verificar cota ou habilitar plano Blaze</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+            )}
+
         {/* ==========================================================
             VIEW: DASHBOARD
            ========================================================== */}
@@ -1731,7 +1873,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       onChange={(e) => setFormData(prev => ({ ...prev, categoria: e.target.value as CategoriaTipo }))}
                       className="w-full bg-black text-white p-2.5 border border-zinc-800 uppercase font-mono text-xs focus:border-white focus:outline-none cursor-pointer"
                     >
-                      {CATEGORIAS_PADRAO.map(cat => (
+                      {activeCategoryNames.map(cat => (
                         <option key={cat} value={cat}>{cat}</option>
                       ))}
                     </select>
@@ -2227,42 +2369,186 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         )}
 
         {/* ==========================================================
-            VIEW: CATEGORIAS
+            VIEW: CATEGORIAS (GERENCIAMENTO EDITÁVEL)
            ========================================================== */}
         {activeView === 'categorias' && (
-          <div className="space-y-6 max-w-4xl animate-in fade-in">
-            <div className="border-b border-zinc-850 pb-6">
-              <h1 className="font-serif text-3xl font-bold uppercase text-white tracking-tight">
-                Categorias Editoriais
-              </h1>
-              <p className="text-xs font-mono text-zinc-400 mt-1">
-                Eixos temáticos para catalogação e filtragem das críticas teatrais.
-              </p>
+          <div className="space-y-8 max-w-5xl animate-in fade-in">
+            {/* Header */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-850 pb-6">
+              <div>
+                <h1 className="font-serif text-3xl font-bold uppercase text-white tracking-tight">
+                  Categorias Editoriais
+                </h1>
+                <p className="text-xs font-mono text-zinc-400 mt-1">
+                  Gerenciamento de eixos temáticos e linguagens para catalogação e filtragem das críticas no portal.
+                </p>
+              </div>
+
+              {!categoriaFormOpen && (
+                <button
+                  id="btn-add-categoria"
+                  onClick={handleOpenNewCategoria}
+                  className="px-5 py-2.5 bg-white text-black font-bold uppercase tracking-wider text-xs hover:bg-zinc-200 transition-colors flex items-center gap-2 cursor-pointer self-start sm:self-auto"
+                >
+                  <PlusCircle className="w-4 h-4" />
+                  <span>NOVA CATEGORIA</span>
+                </button>
+              )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {CATEGORIAS_PADRAO.map(cat => {
-                const count = criticas.filter(c => c.categoria === cat).length;
+            {/* Formulario de Criar / Editar Categoria */}
+            {categoriaFormOpen && (
+              <form onSubmit={handleSaveCategoria} className="bg-zinc-950 border border-zinc-800 p-6 sm:p-8 space-y-6">
+                <div className="flex items-center justify-between border-b border-zinc-850 pb-4">
+                  <h3 className="font-serif text-lg sm:text-xl font-bold uppercase text-white">
+                    {editingCategoriaId ? 'Editar Categoria' : 'Adicionar Nova Categoria'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => { setCategoriaFormOpen(false); setEditingCategoriaId(null); }}
+                    className="text-xs font-mono text-zinc-400 hover:text-white uppercase cursor-pointer"
+                  >
+                    Fechar
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
+                  <div className="sm:col-span-2 space-y-2">
+                    <label className="block text-xs uppercase font-mono tracking-wider text-zinc-300">
+                      Nome da Categoria <span className="text-red-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={categoriaFormData.nome}
+                      onChange={(e) => setCategoriaFormData(prev => ({ ...prev, nome: e.target.value }))}
+                      placeholder="Ex: Teatro, Dança, Palhaçaria, Performance..."
+                      className="w-full bg-black text-white p-3 border border-zinc-800 text-xs focus:border-white focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-xs uppercase font-mono tracking-wider text-zinc-300">
+                      Ordem de Exibição
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={categoriaFormData.ordem}
+                      onChange={(e) => setCategoriaFormData(prev => ({ ...prev, ordem: parseInt(e.target.value) || 1 }))}
+                      className="w-full bg-black text-white p-3 border border-zinc-800 text-xs focus:border-white focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3 space-y-2">
+                    <label className="block text-xs uppercase font-mono tracking-wider text-zinc-300">
+                      Descrição (Opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={categoriaFormData.descricao}
+                      onChange={(e) => setCategoriaFormData(prev => ({ ...prev, descricao: e.target.value }))}
+                      placeholder="Breve descrição da linha curatorial ou linguagem artística..."
+                      className="w-full bg-black text-white p-3 border border-zinc-800 text-xs focus:border-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-3 pt-4 border-t border-zinc-850">
+                  <button
+                    type="button"
+                    onClick={() => { setCategoriaFormOpen(false); setEditingCategoriaId(null); }}
+                    className="px-5 py-2.5 text-xs uppercase tracking-wider text-zinc-400 hover:text-white border border-zinc-800 hover:border-zinc-700 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingCategoria}
+                    className="px-6 py-2.5 bg-white text-black font-bold uppercase tracking-wider text-xs hover:bg-zinc-200 transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    {savingCategoria ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                    <span>{editingCategoriaId ? 'Salvar Alterações' : 'Criar Categoria'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Grid de Categorias */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {categoriasList.map(cat => {
+                const count = criticas.filter(c => c.categoria?.toLowerCase() === cat.nome.toLowerCase()).length;
                 return (
-                  <div key={cat} className="p-5 bg-zinc-950 border border-zinc-850 flex items-center justify-between">
+                  <div key={cat.id} className="p-5 bg-zinc-950 border border-zinc-850 flex flex-col justify-between space-y-4 hover:border-zinc-700 transition-colors">
                     <div>
-                      <h4 className="font-display font-bold uppercase text-sm text-white">{cat}</h4>
-                      <p className="text-[11px] font-mono text-zinc-500 mt-1">{count} {count === 1 ? 'crítica' : 'críticas'}</p>
+                      <div className="flex items-start justify-between gap-2">
+                        <h4 className="font-display font-bold uppercase text-sm text-white tracking-wide">
+                          {cat.nome}
+                        </h4>
+                        <span className="text-[10px] font-mono px-2 py-0.5 bg-zinc-900 text-zinc-400 border border-zinc-800">
+                          #{cat.ordem ?? '-'}
+                        </span>
+                      </div>
+                      {cat.descricao && (
+                        <p className="text-xs text-zinc-400 mt-2 font-light line-clamp-2 leading-relaxed">
+                          {cat.descricao}
+                        </p>
+                      )}
+                      <p className="text-[11px] font-mono text-zinc-500 mt-3 flex items-center gap-1.5">
+                        <FileText className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+                        <span>{count} {count === 1 ? 'crítica catalogada' : 'críticas catalogadas'}</span>
+                      </p>
                     </div>
-                    <button
-                      onClick={() => {
-                        setStatusFilter('all');
-                        setSearchTable(cat);
-                        setActiveView('criticas');
-                      }}
-                      className="text-xs font-mono uppercase text-zinc-400 hover:text-white border border-zinc-800 px-2 py-1"
-                    >
-                      Filtrar
-                    </button>
+
+                    <div className="flex items-center justify-between pt-3 border-t border-zinc-900 gap-2">
+                      <button
+                        onClick={() => {
+                          setStatusFilter('all');
+                          setSearchTable(cat.nome);
+                          setActiveView('criticas');
+                        }}
+                        className="text-[11px] font-mono uppercase text-zinc-400 hover:text-white border border-zinc-800 hover:border-zinc-600 px-2.5 py-1.5 transition-colors cursor-pointer"
+                        title="Ver críticas desta categoria"
+                      >
+                        Ver críticas
+                      </button>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => handleEditCategoria(cat)}
+                          className="p-1.5 text-zinc-400 hover:text-white hover:bg-zinc-900 border border-transparent hover:border-zinc-800 transition-colors cursor-pointer"
+                          title="Editar categoria"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => setCategoriaDeleteModal({ id: cat.id, nome: cat.nome, count })}
+                          className="p-1.5 text-zinc-500 hover:text-red-400 hover:bg-zinc-900 border border-transparent hover:border-zinc-800 transition-colors cursor-pointer"
+                          title="Excluir categoria"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 );
               })}
             </div>
+
+            {/* Modal de Confirmação de Exclusão */}
+            <ModalConfirm
+              isOpen={categoriaDeleteModal !== null}
+              title={`Excluir Categoria: ${categoriaDeleteModal?.nome || ''}`}
+              message={
+                categoriaDeleteModal && categoriaDeleteModal.count > 0
+                  ? `Atenção: Existem ${categoriaDeleteModal.count} crítica(s) associada(s) à categoria "${categoriaDeleteModal.nome}". Ao excluir, as críticas permanecerão intactas no acervo, mas a categoria será removida dos filtros e menus.`
+                  : `Tem certeza que deseja excluir a categoria "${categoriaDeleteModal?.nome || ''}"? Esta ação não poderá ser desfeita.`
+              }
+              confirmText="Excluir Categoria"
+              cancelText="Cancelar"
+              onConfirm={handleConfirmDeleteCategoria}
+              onCancel={() => setCategoriaDeleteModal(null)}
+            />
           </div>
         )}
 

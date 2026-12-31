@@ -1,17 +1,19 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Critica } from '../types';
+import { Critica, CategoriaItem } from '../types';
 import { CriticaCard } from '../components/CriticaCard';
 import { SearchBar } from '../components/SearchBar';
 import { Search, Compass, Sparkles, Filter, RefreshCw } from 'lucide-react';
 
 interface PesquisaPageProps {
   criticas: Critica[];
+  categorias?: CategoriaItem[];
   onSelectCritica: (slug: string) => void;
   initialQuery?: string;
 }
 
 export const PesquisaPage: React.FC<PesquisaPageProps> = ({
   criticas,
+  categorias = [],
   onSelectCritica,
   initialQuery = '',
 }) => {
@@ -97,6 +99,7 @@ export const PesquisaPage: React.FC<PesquisaPageProps> = ({
               onChange={setSearchTerm}
               selectedCategory={selectedCategory}
               onSelectCategory={setSelectedCategory}
+              categories={categorias && categorias.length > 0 ? categorias.map(c => c.nome) : undefined}
               resultsCount={searchResults.length}
               showResultsCount={true}
               autoFocus={true}

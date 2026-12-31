@@ -1,12 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Eye, RefreshCw, Activity, ShieldCheck } from 'lucide-react';
-import { subscribeToSiteStats, registerDeviceVisitOnce, getSiteStats, getLocalSiteStats } from '../services/firebase';
+import { registerDeviceVisitOnce, getSiteStats, getLocalSiteStats } from '../services/firebase';
 import { SiteStats } from '../types';
 
 interface SiteViewsCounterProps {
   className?: string;
   variant?: 'card' | 'compact' | 'minimal';
 }
+
+// Module-level cache and promise deduplication across simultaneous counter instances (e.g. Card + Footer)
+let sharedInflightFetch: Promise<SiteStats> | null = null;
+let sharedInflightVisit: Promise<number> | null = null;
 
 export const SiteViewsCounter: React.FC<SiteViewsCounterProps> = ({ 
   className = '',
@@ -20,38 +24,36 @@ export const SiteViewsCounter: React.FC<SiteViewsCounterProps> = ({
   useEffect(() => {
     let isMounted = true;
 
-    // 1. Instant automatic fetch right on mount (same as clicking manual refresh, but instant)
-    getSiteStats().then((latest) => {
+    // 1. Fetch latest stats with singleton deduplication across instances
+    if (!sharedInflightFetch) {
+      sharedInflightFetch = getSiteStats();
+      sharedInflightFetch.finally(() => {
+        setTimeout(() => { sharedInflightFetch = null; }, 500);
+      });
+    }
+
+    sharedInflightFetch.then((latest) => {
       if (isMounted && latest) {
         setStats(latest);
       }
     }).catch(() => {});
 
     // 2. Register visit ONLY if this device has never been counted before (persisted in localStorage)
-    registerDeviceVisitOnce().then((realCount) => {
+    if (!sharedInflightVisit) {
+      sharedInflightVisit = registerDeviceVisitOnce();
+      sharedInflightVisit.finally(() => {
+        setTimeout(() => { sharedInflightVisit = null; }, 500);
+      });
+    }
+
+    sharedInflightVisit.then((realCount) => {
       if (isMounted && typeof realCount === 'number') {
         setStats(prev => ({ ...prev, totalViews: realCount }));
       }
     }).catch(() => {});
 
-    // 3. Real-time subscription to Firestore for new devices entering
-    const unsubscribe = subscribeToSiteStats((updatedStats) => {
-      if (isMounted && updatedStats) {
-        setStats((prev) => {
-          if (prev.totalViews !== updatedStats.totalViews) {
-            setIsLivePulsing(true);
-            setTimeout(() => {
-              if (isMounted) setIsLivePulsing(false);
-            }, 2000);
-          }
-          return updatedStats;
-        });
-      }
-    });
-
     return () => {
       isMounted = false;
-      unsubscribe();
     };
   }, []);
 

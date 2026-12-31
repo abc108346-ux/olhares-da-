@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { Critica, UserProfile, Pagina, SiteInteressante, PremioOlhares } from './types';
+import { Critica, UserProfile, Pagina, SiteInteressante, PremioOlhares, CategoriaItem } from './types';
 import { 
   fetchAllCriticas, 
   fetchAllPaginas,
@@ -12,11 +12,13 @@ import {
   subscribeToPaginas,
   subscribeToSitesInteressantes,
   subscribeToPremiosOlhares,
+  subscribeToCategorias,
   subscribeToAuth,
   getLocalCriticas,
   getLocalPaginas,
   getLocalSitesInteressantes,
-  getLocalPremiosOlhares
+  getLocalPremiosOlhares,
+  getLocalCategorias
 } from './services/firebase';
 import { Header } from './components/Header';
 import { Footer } from './components/Footer';
@@ -39,6 +41,7 @@ export default function App() {
   const [paginas, setPaginas] = useState<Pagina[]>(() => getLocalPaginas());
   const [sitesInteressantes, setSitesInteressantes] = useState<SiteInteressante[]>(() => getLocalSitesInteressantes());
   const [premiosOlhares, setPremiosOlhares] = useState<PremioOlhares[]>(() => getLocalPremiosOlhares());
+  const [categorias, setCategorias] = useState<CategoriaItem[]>(() => getLocalCategorias());
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
     try {
       const saved = localStorage.getItem('olhares_da_cena_admin_session');
@@ -87,34 +90,43 @@ export default function App() {
       }
     });
 
-    // 2. Real-time subscription to Critiques across all devices
+    const isEditingAdmin = window.location.pathname.startsWith('/admin') || Boolean(currentUser);
+
+    // 2. Subscription to Critiques (smart cached for readers, real-time for admin)
     const unsubCriticas = subscribeToCriticas((items) => {
       if (isMounted && items) {
         setCriticas(items);
         setLoading(false);
       }
-    });
+    }, isEditingAdmin);
 
-    // 3. Real-time subscription to Pages
+    // 3. Pages (cached for readers, real-time for admin)
     const unsubPaginas = subscribeToPaginas((paginasData) => {
       if (isMounted && paginasData) {
         setPaginas(paginasData);
       }
-    });
+    }, isEditingAdmin);
 
-    // 4. Real-time subscription to Sites Interessantes
+    // 4. Sites Interessantes (cached for readers, real-time for admin)
     const unsubSites = subscribeToSitesInteressantes((sitesData) => {
       if (isMounted && sitesData) {
         setSitesInteressantes(sitesData);
       }
-    });
+    }, false, isEditingAdmin);
 
-    // 5. Real-time subscription to Prêmio Olhares da Cena
+    // 5. Prêmio Olhares da Cena (cached for readers, real-time for admin)
     const unsubPremios = subscribeToPremiosOlhares((premiosData) => {
       if (isMounted && premiosData) {
         setPremiosOlhares(premiosData);
       }
-    });
+    }, isEditingAdmin);
+
+    // 6. Categorias Editoriais (cached for readers, real-time for admin)
+    const unsubCategorias = subscribeToCategorias((categoriasData) => {
+      if (isMounted && categoriasData) {
+        setCategorias(categoriasData);
+      }
+    }, isEditingAdmin);
 
     return () => {
       isMounted = false;
@@ -123,6 +135,7 @@ export default function App() {
       unsubPaginas();
       unsubSites();
       unsubPremios();
+      unsubCategorias();
     };
   }, []);
 
@@ -175,10 +188,12 @@ export default function App() {
           paginas={paginas}
           sitesInteressantes={sitesInteressantes}
           premiosOlhares={premiosOlhares}
+          categorias={categorias}
           onCriticasChange={(updated) => setCriticas(updated)}
           onPaginasChange={(updated) => setPaginas(updated)}
           onSitesChange={(updated) => setSitesInteressantes(updated)}
           onPremiosChange={(updated) => setPremiosOlhares(updated)}
+          onCategoriasChange={(updated) => setCategorias(updated)}
           onNavigate={navigateTo}
           onSelectCritica={(slug) => navigateTo(`/criticas/${slug}`)}
         />
@@ -234,6 +249,7 @@ export default function App() {
         <CriticasPage
           criticas={criticas}
           sitesInteressantes={sitesInteressantes}
+          categorias={categorias}
           onSelectCritica={(slug) => navigateTo(`/criticas/${slug}`)}
         />
       );
@@ -245,6 +261,7 @@ export default function App() {
         <PesquisaPage
           criticas={criticas}
           initialQuery={initialSearchQuery}
+          categorias={categorias}
           onSelectCritica={(slug) => navigateTo(`/criticas/${slug}`)}
         />
       );

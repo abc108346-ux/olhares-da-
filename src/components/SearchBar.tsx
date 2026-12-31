@@ -7,13 +7,14 @@ interface SearchBarProps {
   onChange: (val: string) => void;
   selectedCategory?: string;
   onSelectCategory?: (cat: string) => void;
+  categories?: string[];
   resultsCount?: number;
   showResultsCount?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
 }
 
-const CATEGORIAS_LIST: (CategoriaTipo | 'Todas')[] = [
+const DEFAULT_CATEGORIAS_LIST: string[] = [
   'Todas',
   'Teatro',
   'Dança',
@@ -29,11 +30,15 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   onChange,
   selectedCategory = 'Todas',
   onSelectCategory,
+  categories,
   resultsCount,
   showResultsCount = false,
   placeholder = 'Pesquisar críticas, espetáculos, companhias, autores...',
   autoFocus = false
 }) => {
+  const activeCategoriesList = categories && categories.length > 0 
+    ? ['Todas', ...categories.filter(c => c !== 'Todas')]
+    : DEFAULT_CATEGORIAS_LIST;
   return (
     <div id="search-bar-container" className="w-full space-y-4">
       {/* Input box */}
@@ -68,7 +73,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           <span className="text-[11px] uppercase tracking-wider text-zinc-400 mr-1 hidden sm:inline">
             Filtrar:
           </span>
-          {CATEGORIAS_LIST.map((cat) => {
+          {activeCategoriesList.map((cat) => {
             const isSelected = selectedCategory === cat;
             return (
               <button

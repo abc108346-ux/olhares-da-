@@ -87,6 +87,20 @@
         "atualizadoEm": { "type": "string" }
       },
       "required": ["ordem", "titulo", "link", "ativo"]
+    },
+    "categoria": {
+      "title": "Categoria",
+      "description": "Categorias editoriais das artes cênicas",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nome": { "type": "string" },
+        "descricao": { "type": "string" },
+        "ordem": { "type": "number" },
+        "criadoEm": { "type": "string" },
+        "atualizadoEm": { "type": "string" }
+      },
+      "required": ["id", "nome"]
     }
   },
   "firestore": {
@@ -109,6 +123,10 @@
     "/premios_olhares/{premioId}": {
       "schema": { "$ref": "#/entities/premioOlhares" },
       "description": "Coleção dos 15 espaços e links do Prêmio Olhares da Cena"
+    },
+    "/categorias/{categoriaId}": {
+      "schema": { "$ref": "#/entities/categoria" },
+      "description": "Coleção de categorias editoriais"
     }
   }
 }
