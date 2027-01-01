@@ -79,65 +79,70 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Initial Data Load and Auth state
+  // Initial Core Data Load and Auth state (ZERO live onSnapshot listeners)
   useEffect(() => {
     let isMounted = true;
 
-    // 1. Subscribe to Firebase auth
     const unsubAuth = subscribeToAuth((user) => {
       if (isMounted) {
         setCurrentUser(user);
       }
     });
 
-    const isEditingAdmin = window.location.pathname.startsWith('/admin') || Boolean(currentUser);
-
-    // 2. Subscription to Critiques (smart cached for readers, real-time for admin)
+    // Load only core data needed for Home & Nav via IndexedDB + settings/meta version check
     const unsubCriticas = subscribeToCriticas((items) => {
       if (isMounted && items) {
         setCriticas(items);
         setLoading(false);
       }
-    }, isEditingAdmin);
+    }, false);
 
-    // 3. Pages (cached for readers, real-time for admin)
     const unsubPaginas = subscribeToPaginas((paginasData) => {
       if (isMounted && paginasData) {
         setPaginas(paginasData);
       }
-    }, isEditingAdmin);
-
-    // 4. Sites Interessantes (cached for readers, real-time for admin)
-    const unsubSites = subscribeToSitesInteressantes((sitesData) => {
-      if (isMounted && sitesData) {
-        setSitesInteressantes(sitesData);
-      }
-    }, false, isEditingAdmin);
-
-    // 5. Prêmio Olhares da Cena (cached for readers, real-time for admin)
-    const unsubPremios = subscribeToPremiosOlhares((premiosData) => {
-      if (isMounted && premiosData) {
-        setPremiosOlhares(premiosData);
-      }
-    }, isEditingAdmin);
-
-    // 6. Categorias Editoriais (cached for readers, real-time for admin)
-    const unsubCategorias = subscribeToCategorias((categoriasData) => {
-      if (isMounted && categoriasData) {
-        setCategorias(categoriasData);
-      }
-    }, isEditingAdmin);
+    }, false);
 
     return () => {
       isMounted = false;
       unsubAuth();
       unsubCriticas();
       unsubPaginas();
-      unsubSites();
-      unsubPremios();
-      unsubCategorias();
     };
   }, []);
+
+  // Load secondary collections ON DEMAND only when the active route actually needs them
+  const routePath = currentPath.split('?')[0];
+  const needsSites = routePath === '/criticas' || routePath.startsWith('/criticas/') || routePath.startsWith('/admin');
+  const needsCategorias = routePath === '/criticas' || routePath === '/pesquisa' || routePath.startsWith('/admin');
+  const needsPremios = routePath === '/premio-olhares-da-cena' || routePath === '/premio' || routePath === '/premios' || routePath.startsWith('/admin');
+
+  useEffect(() => {
+    if (!needsSites) return;
+    let isMounted = true;
+    const unsub = subscribeToSitesInteressantes((sitesData) => {
+      if (isMounted && sitesData) setSitesInteressantes(sitesData);
+    }, false, false);
+    return () => { isMounted = false; unsub(); };
+  }, [needsSites]);
+
+  useEffect(() => {
+    if (!needsCategorias) return;
+    let isMounted = true;
+    const unsub = subscribeToCategorias((categoriasData) => {
+      if (isMounted && categoriasData) setCategorias(categoriasData);
+    }, false);
+    return () => { isMounted = false; unsub(); };
+  }, [needsCategorias]);
+
+  useEffect(() => {
+    if (!needsPremios) return;
+    let isMounted = true;
+    const unsub = subscribeToPremiosOlhares((premiosData) => {
+      if (isMounted && premiosData) setPremiosOlhares(premiosData);
+    }, false);
+    return () => { isMounted = false; unsub(); };
+  }, [needsPremios]);
 
   // Prefetch non-critical public routes on idle so navigation feels instant without blocking initial mobile paint
   useEffect(() => {

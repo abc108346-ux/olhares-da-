@@ -39,6 +39,7 @@ import { RichTextEditor } from '../components/RichTextEditor';
 import { ImageUploadManager } from '../components/ImageUploadManager';
 import { ModalConfirm } from '../components/ModalConfirm';
 import { formatDateBr } from '../components/CriticaCard';
+import { compressImageToDataUrl } from '../services/imageCompress';
 import { 
   LayoutDashboard, 
   FileText, 
@@ -1102,23 +1103,20 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
   };
 
-  const handlePremioFileUpload = (index: number, e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePremioFileUpload = async (index: number, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 5 * 1024 * 1024) {
       showNotification('A imagem deve ter no máximo 5MB.', 'error');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64 = reader.result as string;
-      handleUpdatePremioField(index, 'imagem', base64);
-      showNotification('Imagem anexada com sucesso!');
-    };
-    reader.onerror = () => {
+    try {
+      const compressed = await compressImageToDataUrl(file, { maxWidth: 800, maxHeight: 800, quality: 0.72 });
+      handleUpdatePremioField(index, 'imagem', compressed);
+      showNotification('Imagem otimizada e anexada com sucesso!');
+    } catch {
       showNotification('Erro ao processar imagem.', 'error');
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   return (
@@ -1342,7 +1340,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   <span>Aviso: Limite Diário de Leituras Gratuitas do Firestore Atingido</span>
                 </div>
                 <p className="text-amber-200/90 leading-relaxed font-sans text-xs">
-                  O banco de dados atingiu a cota diária de 50.000 leituras gratuitas do plano Spark. Suas publicações continuam sendo salvas com sucesso no banco de dados, mas novos navegadores ou visitantes sem cache verão a listagem vazia até a cota ser renovada automaticamente à meia-noite (00:00 PT / 05:00 de Brasília) ou até a ativação do plano Blaze no console do Firebase.
+                  Este banco gratuito do Firestore atingiu a cota diária de 50.000 unidades de leitura (cada 4 KiB lidos conta 1 unidade — imagens em base64 multiplicam esse consumo). A cota reseta à meia-noite (00:00 PT / 05:00 de Brasília) ou pode ser liberada fazendo upgrade no console do Firebase. Certifique-se também de republicar o site para ativar o novo cache IndexedDB e o controle de versão.
                 </p>
                 <div className="pt-1">
                   <a 

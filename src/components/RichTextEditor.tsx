@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { compressImageToDataUrl } from '../services/imageCompress';
 import {
   Undo,
   Redo,
@@ -913,18 +914,21 @@ export const RichTextEditor: React.FC<RichTextEditorProps> = ({
     setActivePopover(null);
   };
 
-  // Handle local image file upload (base64)
-  const handleLocalImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle local image file upload (compressed data URL to minimize Firestore read units)
+  const handleLocalImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (reader.result) {
-        setImgUrl(reader.result as string);
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressImageToDataUrl(file, { maxWidth: 1000, maxHeight: 1000, quality: 0.72 });
+      setImgUrl(compressed);
+    } catch {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (reader.result) setImgUrl(reader.result as string);
+      };
+      reader.readAsDataURL(file);
+    }
   };
 
   // Insert Video Action

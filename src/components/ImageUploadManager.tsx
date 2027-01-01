@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Upload, Link as LinkIcon, Trash2, CheckCircle2, Image as ImageIcon } from 'lucide-react';
+import { compressImageToDataUrl } from '../services/imageCompress';
 
 interface ImageUploadManagerProps {
   label: string;
@@ -30,7 +31,7 @@ export const ImageUploadManager: React.FC<ImageUploadManagerProps> = ({
     onChange(inputUrl.trim());
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -41,18 +42,15 @@ export const ImageUploadManager: React.FC<ImageUploadManagerProps> = ({
     }
 
     setUploading(true);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64 = reader.result as string;
-      onChange(base64);
-      setInputUrl(base64);
-      setUploading(false);
-    };
-    reader.onerror = () => {
+    try {
+      const compressed = await compressImageToDataUrl(file, { maxWidth: 1000, maxHeight: 1000, quality: 0.72 });
+      onChange(compressed);
+      setInputUrl(compressed);
+    } catch {
       alert('Erro ao ler a imagem. Tente novamente.');
+    } finally {
       setUploading(false);
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   const handleRemoveImage = () => {

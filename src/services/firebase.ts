@@ -31,6 +31,7 @@ import {
 } from 'firebase/auth';
 import { Critica, UserProfile, Pagina, HomeSettings, SiteStats, SiteInteressante, PremioOlhares, CategoriaItem } from '../types';
 import { INITIAL_CRITICAS } from '../data/initialCriticas';
+import { idbGet, idbSet } from './idbCache';
 
 import firebaseConfigJson from '../../firebase-applet-config.json';
 
@@ -125,29 +126,49 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   return errInfo;
 }
 
-let quotaExceededState = false;
+let quotaExceededUntil = 0;
+const QUOTA_COOLDOWN_MS = 15 * 60 * 1000; // 15 min circuit breaker across tabs/refreshes
+const QUOTA_STORAGE_KEY = 'olhares_quota_exceeded_until';
 
 export const isFirestoreQuotaExceeded = (): boolean => {
-  if (quotaExceededState) return true;
+  const now = Date.now();
+  if (quotaExceededUntil > now) return true;
   try {
-    return sessionStorage.getItem('olhares_quota_exceeded') === 'true';
-  } catch {
-    return false;
-  }
+    const raw = localStorage.getItem(QUOTA_STORAGE_KEY);
+    if (raw) {
+      const until = parseInt(raw, 10);
+      if (until > now) {
+        quotaExceededUntil = until;
+        return true;
+      }
+      localStorage.removeItem(QUOTA_STORAGE_KEY);
+    }
+    if (sessionStorage.getItem('olhares_quota_exceeded') === 'true') {
+      quotaExceededUntil = now + QUOTA_COOLDOWN_MS;
+      return true;
+    }
+  } catch {}
+  return false;
 };
 
 export const setFirestoreQuotaExceeded = (exceeded: boolean) => {
-  quotaExceededState = exceeded;
-  try {
-    if (exceeded) {
+  if (exceeded) {
+    const until = Date.now() + QUOTA_COOLDOWN_MS;
+    quotaExceededUntil = until;
+    try {
+      localStorage.setItem(QUOTA_STORAGE_KEY, String(until));
       sessionStorage.setItem('olhares_quota_exceeded', 'true');
-    } else {
+    } catch {}
+  } else {
+    quotaExceededUntil = 0;
+    try {
+      localStorage.removeItem(QUOTA_STORAGE_KEY);
       sessionStorage.removeItem('olhares_quota_exceeded');
-    }
-  } catch {}
+    } catch {}
+  }
 };
 
-// Local Cache Helpers
+// Local Cache Helpers (localStorage is best-effort for instant sync paint; IndexedDB is the reliable store)
 export const getLocalCriticas = (): Critica[] => {
   try {
     const cached = localStorage.getItem(STORAGE_KEY);
@@ -164,23 +185,42 @@ export const getLocalCriticas = (): Critica[] => {
 };
 
 export const setLocalCriticas = (items: Critica[]) => {
+  // Always persist in IndexedDB (no 5MB wall even if docs have base64 images)
+  idbSet(STORAGE_KEY, items).catch(() => {});
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-  } catch (e) {
-    console.warn('Could not write to localStorage:', e);
+  } catch {
+    // Expected if base64 images exceed 5MB localStorage limit; IndexedDB holds full data safely.
   }
 };
 
-// Cache TTL constants (reduces Firestore reads by >90% for public visitors)
-export const CRITICAS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache for readers
-export const STATIC_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes for pages, awards, categories
+// Cache TTL constants (drastically cuts Firestore read units)
+export const META_CHECK_TTL_MS = 5 * 60 * 1000;      // Check 100-byte settings/meta at most once per 5 min
+export const CRITICAS_CACHE_TTL_MS = 30 * 60 * 1000; // Fallback TTL: 30 minutes
+export const STATIC_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // Fallback TTL: 2 hours for static data
+export const STATS_CACHE_TTL_MS = 30 * 60 * 1000;    // 30 minutes for visitor counter
+
+export type MetaVersionKey = 'criticasV' | 'paginasV' | 'sitesV' | 'premiosV' | 'categoriasV' | 'homeV';
+
+export interface MetaVersions {
+  criticasV?: number;
+  paginasV?: number;
+  sitesV?: number;
+  premiosV?: number;
+  categoriasV?: number;
+  homeV?: number;
+}
+
+const META_CACHE_KEY = 'olhares_meta_versions_v1';
+const META_TS_KEY = 'olhares_meta_checked_ts';
+let inflightMetaPromise: Promise<MetaVersions | null> | null = null;
 
 export const isCacheFresh = (timestampKey: string, ttlMs: number): boolean => {
   try {
     const last = localStorage.getItem(timestampKey);
     if (!last) return false;
     const time = parseInt(last, 10);
-    return Date.now() - time < ttlMs;
+    return Number.isFinite(time) && Date.now() - time < ttlMs;
   } catch {
     return false;
   }
@@ -198,155 +238,213 @@ export const invalidateCacheKey = (timestampKey: string) => {
   } catch {}
 };
 
-/**
- * Real-time listener or cached fetch for critiques collection
- */
-export const subscribeToCriticas = (callback: (criticas: Critica[]) => void, forceLive = false) => {
-  const local = getLocalCriticas();
-
-  // If quota was already exceeded, avoid hammering Firestore with failing requests
-  if (isFirestoreQuotaExceeded()) {
-    callback(local);
-    return () => {};
-  }
-
-  // If not in forced live mode (admin) and cache is fresh, deliver local cached critiques (0 reads)
-  if (!forceLive && local.length > 0 && isCacheFresh('olhares_criticas_ts', CRITICAS_CACHE_TTL_MS)) {
-    callback(local);
-    return () => {};
-  }
-
+function getStoredMeta(): MetaVersions | null {
   try {
-    const criticasRef = collection(db, 'criticas');
-    return onSnapshot(criticasRef, (snapshot) => {
-      const items: Critica[] = [];
-      snapshot.forEach((d) => {
-        items.push({
-          ...(d.data() as Critica),
-          id: d.id,
-        });
-      });
-      items.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
-      setLocalCriticas(items);
-      markCacheFetched('olhares_criticas_ts');
-      callback(items);
-    }, (error) => {
-      if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
-        setFirestoreQuotaExceeded(true);
-      } else if ((error as any)?.code !== 'unavailable') {
-        console.warn('Real-time criticas snapshot error:', error);
+    const raw = localStorage.getItem(META_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as MetaVersions) : null;
+  } catch {
+    return null;
+  }
+}
+
+function setStoredMeta(meta: MetaVersions) {
+  try {
+    localStorage.setItem(META_CACHE_KEY, JSON.stringify(meta));
+    markCacheFetched(META_TS_KEY);
+  } catch {}
+}
+
+/**
+ * Fetches the tiny (~100 byte) settings/meta version doc (1 read unit).
+ * Deduplicated and cached for 5 minutes across reloads.
+ */
+export const fetchMetaVersions = async (forceRefresh = false): Promise<MetaVersions | null> => {
+  if (isFirestoreQuotaExceeded()) return getStoredMeta();
+  if (!forceRefresh && isCacheFresh(META_TS_KEY, META_CHECK_TTL_MS)) {
+    return getStoredMeta();
+  }
+  if (!forceRefresh && inflightMetaPromise) {
+    return inflightMetaPromise;
+  }
+
+  const p = (async (): Promise<MetaVersions | null> => {
+    // Mark checked BEFORE network call so errors never cause retry storms
+    markCacheFetched(META_TS_KEY);
+    try {
+      const snap = await getDoc(doc(db, 'settings', 'meta'));
+      if (snap.exists()) {
+        const data = snap.data() as MetaVersions;
+        setStoredMeta(data);
+        return data;
       }
-      callback(getLocalCriticas());
-    });
-  } catch (err) {
-    console.warn('Failed to attach criticas onSnapshot:', err);
-    callback(getLocalCriticas());
-    return () => {};
+    } catch (err: any) {
+      if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+        setFirestoreQuotaExceeded(true);
+      }
+    }
+    return getStoredMeta();
+  })();
+
+  inflightMetaPromise = p;
+  p.finally(() => {
+    setTimeout(() => {
+      if (inflightMetaPromise === p) inflightMetaPromise = null;
+    }, 500);
+  });
+  return p;
+};
+
+/**
+ * Bumps a single collection's version timestamp in settings/meta after an admin write/delete.
+ * Costs 1 tiny write and saves thousands of collection reads across all visitors.
+ */
+export const bumpMetaVersion = async (key: MetaVersionKey): Promise<void> => {
+  const version = Date.now();
+  const current = getStoredMeta() || {};
+  setStoredMeta({ ...current, [key]: version });
+  try {
+    await setDoc(doc(db, 'settings', 'meta'), { [key]: version }, { merge: true });
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
   }
 };
 
 /**
- * Real-time listener or cached fetch for paginas collection
+ * Cached one-time fetch for critiques collection (NO live onSnapshot listener).
+ * Uses IndexedDB (50MB+) so base64 images never break caching.
+ */
+export const subscribeToCriticas = (callback: (criticas: Critica[]) => void, forceLive = false) => {
+  let cancelled = false;
+  (async () => {
+    const idbEntry = await idbGet<Critica[]>(STORAGE_KEY);
+    const localSync = getLocalCriticas();
+    const cached = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : localSync;
+    if (!cancelled && cached.length > 0) {
+      callback(cached);
+    }
+
+    if (isFirestoreQuotaExceeded()) {
+      if (!cancelled) callback(cached);
+      return;
+    }
+
+    // Check version doc (1 read unit max per 5 min)
+    let needsFetch = forceLive || !idbEntry || !Array.isArray(idbEntry.value);
+    if (!needsFetch) {
+      const meta = await fetchMetaVersions(false);
+      if (meta?.criticasV && idbEntry?.version && meta.criticasV <= idbEntry.version) {
+        return; // Up to date! 0 collection reads!
+      }
+      if (meta?.criticasV && (!idbEntry?.version || meta.criticasV > idbEntry.version)) {
+        needsFetch = true;
+      } else if (Date.now() - (idbEntry?.timestamp || 0) >= CRITICAS_CACHE_TTL_MS) {
+        needsFetch = true;
+      }
+    }
+
+    if (!needsFetch) return;
+
+    const fresh = await fetchAllCriticas(false, true);
+    if (!cancelled) callback(fresh);
+  })();
+
+  return () => {
+    cancelled = true;
+  };
+};
+
+/**
+ * Cached one-time fetch for paginas collection (NO live onSnapshot listener).
  */
 export const subscribeToPaginas = (callback: (paginas: Pagina[]) => void, forceLive = false) => {
-  const local = getLocalPaginas();
+  let cancelled = false;
+  (async () => {
+    const idbEntry = await idbGet<Pagina[]>(PAGINAS_STORAGE_KEY);
+    const localSync = getLocalPaginas();
+    const cached = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : localSync;
+    if (!cancelled && cached.length > 0) {
+      callback(cached);
+    }
 
-  if (isFirestoreQuotaExceeded()) {
-    callback(local);
-    return () => {};
-  }
+    if (isFirestoreQuotaExceeded()) {
+      if (!cancelled) callback(cached);
+      return;
+    }
 
-  if (!forceLive && local.length > 0 && isCacheFresh('olhares_paginas_ts', STATIC_CACHE_TTL_MS)) {
-    callback(local);
-    return () => {};
-  }
-
-  try {
-    const paginasRef = collection(db, 'paginas');
-    return onSnapshot(paginasRef, (snapshot) => {
-      if (!snapshot.empty) {
-        const items: Pagina[] = [];
-        snapshot.forEach((d) => {
-          items.push({ ...(d.data() as Pagina), id: d.id });
-        });
-        setLocalPaginas(items);
-        markCacheFetched('olhares_paginas_ts');
-        callback(items);
-      } else {
-        callback(getLocalPaginas());
+    let needsFetch = forceLive || !idbEntry || !Array.isArray(idbEntry.value);
+    if (!needsFetch) {
+      const meta = await fetchMetaVersions(false);
+      if (meta?.paginasV && idbEntry?.version && meta.paginasV <= idbEntry.version) {
+        return;
       }
-    }, (error) => {
-      if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
-        setFirestoreQuotaExceeded(true);
-      } else if ((error as any)?.code !== 'unavailable') {
-        console.warn('Real-time paginas snapshot error:', error);
+      if (meta?.paginasV && (!idbEntry?.version || meta.paginasV > idbEntry.version)) {
+        needsFetch = true;
+      } else if (Date.now() - (idbEntry?.timestamp || 0) >= STATIC_CACHE_TTL_MS) {
+        needsFetch = true;
       }
-      callback(getLocalPaginas());
-    });
-  } catch (err) {
-    console.warn('Failed to attach paginas onSnapshot:', err);
-    callback(getLocalPaginas());
-    return () => {};
-  }
+    }
+
+    if (!needsFetch) return;
+
+    const fresh = await fetchAllPaginas(false, true);
+    if (!cancelled) callback(fresh);
+  })();
+
+  return () => {
+    cancelled = true;
+  };
 };
 
 /**
  * Fetch all critiques with sorting and optional published filter.
  */
 export const fetchAllCriticas = async (onlyPublished = true, forceRefresh = false): Promise<Critica[]> => {
-  const local = getLocalCriticas();
+  const idbEntry = await idbGet<Critica[]>(STORAGE_KEY);
+  const local = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCriticas();
 
   // If cached and fresh, serve directly from cache (0 reads)
-  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_criticas_ts', CRITICAS_CACHE_TTL_MS)) {
-    local.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
-    return onlyPublished ? local.filter(c => c.publicada) : local;
+  if (!forceRefresh && idbEntry && Array.isArray(idbEntry.value) && Date.now() - idbEntry.timestamp < CRITICAS_CACHE_TTL_MS) {
+    const sorted = [...local].sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
+    return onlyPublished ? sorted.filter(c => c.publicada) : sorted;
   }
 
   // If quota is exceeded, do not hit Firestore
   if (isFirestoreQuotaExceeded()) {
-    local.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
-    return onlyPublished ? local.filter(c => c.publicada) : local;
+    const sorted = [...local].sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
+    return onlyPublished ? sorted.filter(c => c.publicada) : sorted;
   }
 
   try {
     const criticasRef = collection(db, 'criticas');
     const snapshot = await getDocs(criticasRef);
-    
-    if (!snapshot.empty) {
-      const items: Critica[] = [];
-      snapshot.forEach((d) => {
-        const data = d.data() as Critica;
-        items.push({
-          ...data,
-          id: d.id,
-        });
+    const items: Critica[] = [];
+    snapshot.forEach((d) => {
+      const data = d.data() as Critica;
+      items.push({
+        ...data,
+        id: d.id,
       });
+    });
 
-      // Sort by publication date descending
-      items.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
-      
-      // Update local cache
-      setLocalCriticas(items);
-      markCacheFetched('olhares_criticas_ts');
-      
-      if (onlyPublished) {
-        return items.filter(c => c.publicada);
-      }
-      return items;
-    }
+    items.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
+
+    const meta = getStoredMeta();
+    await idbSet(STORAGE_KEY, items, meta?.criticasV || Date.now());
+    setLocalCriticas(items);
+    markCacheFetched('olhares_criticas_ts');
+
+    return onlyPublished ? items.filter(c => c.publicada) : items;
   } catch (err: any) {
     if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
       setFirestoreQuotaExceeded(true);
     }
-    console.warn('Firestore fetch error, falling back to local storage:', err);
+    console.warn('Firestore fetch error, falling back to cache:', err);
   }
 
-  // Fallback to local storage / initial state
-  local.sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
-  if (onlyPublished) {
-    return local.filter(c => c.publicada);
-  }
-  return local;
+  const sorted = [...local].sort((a, b) => new Date(b.dataPublicacao || '').getTime() - new Date(a.dataPublicacao || '').getTime());
+  return onlyPublished ? sorted.filter(c => c.publicada) : sorted;
 };
 
 /**
@@ -396,8 +494,9 @@ export const saveCriticaToDb = async (critica: Critica): Promise<Critica> => {
     dataAtualizacao: new Date().toISOString().split('T')[0],
   };
 
-  // 1. Update local storage immediately for fast UI feedback
-  const local = getLocalCriticas();
+  // 1. Update IndexedDB + localStorage immediately for fast UI feedback
+  const idbEntry = await idbGet<Critica[]>(STORAGE_KEY);
+  const local = [...((idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCriticas())];
   const index = local.findIndex(c => c.id === finalCritica.id || c.slug === finalCritica.slug);
   if (index >= 0) {
     local[index] = finalCritica;
@@ -406,10 +505,13 @@ export const saveCriticaToDb = async (critica: Critica): Promise<Critica> => {
   }
   setLocalCriticas(local);
 
-  // 2. Persist to Firestore
+  // 2. Persist to Firestore + bump version doc
   try {
     const docRef = doc(db, 'criticas', finalCritica.id);
     await setDoc(docRef, finalCritica, { merge: true });
+    await bumpMetaVersion('criticasV');
+    await idbSet(STORAGE_KEY, local, getStoredMeta()?.criticasV || Date.now());
+    markCacheFetched('olhares_criticas_ts');
     console.log('Saved to Firestore successfully:', finalCritica.id);
   } catch (err) {
     console.error('Error writing directly to Firestore:', err);
@@ -423,14 +525,18 @@ export const saveCriticaToDb = async (critica: Critica): Promise<Critica> => {
  * Delete a critique from Firestore and local storage.
  */
 export const deleteCriticaFromDb = async (id: string): Promise<boolean> => {
-  // 1. Remove from local storage
-  const local = getLocalCriticas().filter(c => c.id !== id);
+  // 1. Remove from IndexedDB + localStorage
+  const idbEntry = await idbGet<Critica[]>(STORAGE_KEY);
+  const base = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCriticas();
+  const local = base.filter(c => c.id !== id);
   setLocalCriticas(local);
 
-  // 2. Remove from Firestore
+  // 2. Remove from Firestore + bump version doc
   try {
     const docRef = doc(db, 'criticas', id);
     await deleteDoc(docRef);
+    await bumpMetaVersion('criticasV');
+    await idbSet(STORAGE_KEY, local, getStoredMeta()?.criticasV || Date.now());
     console.log(`Document ${id} successfully deleted from Firestore.`);
     return true;
   } catch (err) {
@@ -476,17 +582,19 @@ export const getLocalPaginas = (): Pagina[] => {
 };
 
 export const setLocalPaginas = (items: Pagina[]) => {
+  idbSet(PAGINAS_STORAGE_KEY, items).catch(() => {});
   try {
     localStorage.setItem(PAGINAS_STORAGE_KEY, JSON.stringify(items));
-  } catch (e) {
-    console.warn('Could not write paginas to localStorage:', e);
+  } catch {
+    // IndexedDB safely stores full payload
   }
 };
 
 export const fetchAllPaginas = async (onlyPublished = true, forceRefresh = false): Promise<Pagina[]> => {
-  const local = getLocalPaginas();
+  const idbEntry = await idbGet<Pagina[]>(PAGINAS_STORAGE_KEY);
+  const local = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPaginas();
 
-  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_paginas_ts', STATIC_CACHE_TTL_MS)) {
+  if (!forceRefresh && idbEntry && Array.isArray(idbEntry.value) && Date.now() - idbEntry.timestamp < STATIC_CACHE_TTL_MS) {
     return onlyPublished ? local.filter(p => p.publicada) : local;
   }
 
@@ -497,20 +605,16 @@ export const fetchAllPaginas = async (onlyPublished = true, forceRefresh = false
   try {
     const paginasRef = collection(db, 'paginas');
     const snapshot = await getDocs(paginasRef);
-    
-    if (!snapshot.empty) {
-      const items: Pagina[] = [];
-      snapshot.forEach((d) => {
-        items.push({ ...d.data(), id: d.id } as Pagina);
-      });
-      setLocalPaginas(items);
-      markCacheFetched('olhares_paginas_ts');
-      
-      if (onlyPublished) {
-        return items.filter(p => p.publicada);
-      }
-      return items;
-    }
+    const items: Pagina[] = [];
+    snapshot.forEach((d) => {
+      items.push({ ...d.data(), id: d.id } as Pagina);
+    });
+    const meta = getStoredMeta();
+    await idbSet(PAGINAS_STORAGE_KEY, items, meta?.paginasV || Date.now());
+    setLocalPaginas(items);
+    markCacheFetched('olhares_paginas_ts');
+
+    return onlyPublished ? items.filter(p => p.publicada) : items;
   } catch (err: any) {
     if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
       setFirestoreQuotaExceeded(true);
@@ -518,10 +622,7 @@ export const fetchAllPaginas = async (onlyPublished = true, forceRefresh = false
     console.warn('Firestore fetch paginas error, fallback local:', err);
   }
   
-  if (onlyPublished) {
-    return local.filter(p => p.publicada);
-  }
-  return local;
+  return onlyPublished ? local.filter(p => p.publicada) : local;
 };
 
 export const savePaginaToDb = async (pagina: Pagina): Promise<Pagina> => {
@@ -530,7 +631,8 @@ export const savePaginaToDb = async (pagina: Pagina): Promise<Pagina> => {
     dataAtualizacao: new Date().toISOString(),
   };
 
-  const local = getLocalPaginas();
+  const idbEntry = await idbGet<Pagina[]>(PAGINAS_STORAGE_KEY);
+  const local = [...((idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPaginas())];
   const index = local.findIndex(p => p.id === finalPagina.id);
   if (index >= 0) {
     local[index] = finalPagina;
@@ -542,6 +644,8 @@ export const savePaginaToDb = async (pagina: Pagina): Promise<Pagina> => {
   try {
     const docRef = doc(db, 'paginas', finalPagina.id);
     await setDoc(docRef, finalPagina, { merge: true });
+    await bumpMetaVersion('paginasV');
+    await idbSet(PAGINAS_STORAGE_KEY, local, getStoredMeta()?.paginasV || Date.now());
   } catch (err) {
     console.warn('Could not save pagina to Firestore:', err);
     throw err;
@@ -550,12 +654,16 @@ export const savePaginaToDb = async (pagina: Pagina): Promise<Pagina> => {
 };
 
 export const deletePaginaFromDb = async (id: string): Promise<boolean> => {
-  const local = getLocalPaginas().filter(p => p.id !== id);
+  const idbEntry = await idbGet<Pagina[]>(PAGINAS_STORAGE_KEY);
+  const base = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPaginas();
+  const local = base.filter(p => p.id !== id);
   setLocalPaginas(local);
 
   try {
     const docRef = doc(db, 'paginas', id);
     await deleteDoc(docRef);
+    await bumpMetaVersion('paginasV');
+    await idbSet(PAGINAS_STORAGE_KEY, local, getStoredMeta()?.paginasV || Date.now());
     console.log(`Pagina ${id} successfully deleted from Firestore.`);
     return true;
   } catch (err) {
@@ -580,28 +688,44 @@ export const getLocalHomeSettings = (): HomeSettings | null => {
 };
 
 export const setLocalHomeSettings = (settings: HomeSettings) => {
+  idbSet(HOME_SETTINGS_STORAGE_KEY, settings).catch(() => {});
   try {
     localStorage.setItem(HOME_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {}
 };
 
 export const getHomeSettings = async (forceRefresh = false): Promise<HomeSettings | null> => {
-  const local = getLocalHomeSettings();
-  if (!forceRefresh && local && isCacheFresh('olhares_home_settings_ts', STATIC_CACHE_TTL_MS)) {
-    return local; // 0 reads
-  }
+  const idbEntry = await idbGet<HomeSettings>(HOME_SETTINGS_STORAGE_KEY);
+  const local = idbEntry?.value || getLocalHomeSettings();
 
   if (isFirestoreQuotaExceeded()) {
     return local;
   }
 
+  if (!forceRefresh && local) {
+    if (idbEntry) {
+      const meta = await fetchMetaVersions(false);
+      if (meta?.homeV && idbEntry.version && meta.homeV <= idbEntry.version) {
+        return local; // 0 reads
+      }
+      if (!meta?.homeV && Date.now() - idbEntry.timestamp < STATIC_CACHE_TTL_MS) {
+        return local;
+      }
+    } else if (isCacheFresh('olhares_home_settings_ts', STATIC_CACHE_TTL_MS)) {
+      return local;
+    }
+  }
+
+  // Mark checked before fetch so errors never loop
+  markCacheFetched('olhares_home_settings_ts');
   try {
     const docRef = doc(db, 'settings', 'home');
     const snapshot = await getDoc(docRef);
     if (snapshot.exists()) {
       const data = snapshot.data() as HomeSettings;
+      const meta = getStoredMeta();
+      await idbSet(HOME_SETTINGS_STORAGE_KEY, data, meta?.homeV || Date.now());
       setLocalHomeSettings(data);
-      markCacheFetched('olhares_home_settings_ts');
       return data;
     }
   } catch (err: any) {
@@ -621,6 +745,8 @@ export const saveHomeSettings = async (settings: HomeSettings): Promise<boolean>
   try {
     const docRef = doc(db, 'settings', 'home');
     await setDoc(docRef, settings, { merge: true });
+    await bumpMetaVersion('homeV');
+    await idbSet(HOME_SETTINGS_STORAGE_KEY, settings, getStoredMeta()?.homeV || Date.now());
     return true;
   } catch (err) {
     console.warn('Could not save home settings to Firestore:', err);
@@ -699,14 +825,18 @@ export const setLocalSiteStats = (stats: SiteStats) => {
 };
 
 let lastStatsFetchTimestamp = 0;
-const STATS_FETCH_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes cooldown to prevent read spikes
+const STATS_TS_KEY = 'olhares_site_stats_ts';
 
 /**
- * Fetch current site stats once from Firestore (read-only, does NOT increment)
- * Deduplicates in-flight calls and applies cooldown so multiple components loading simultaneously don't make duplicate queries.
+ * Fetch current site stats once from Firestore (read-only, does NOT increment).
+ * Strictly honors quota circuit breaker and 30-min persistent TTL across reloads.
  */
 export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteStats> => {
-  if (!forceRefresh && (Date.now() - lastStatsFetchTimestamp < STATS_FETCH_COOLDOWN_MS)) {
+  if (isFirestoreQuotaExceeded()) {
+    return getLocalSiteStats();
+  }
+
+  if (!forceRefresh && (Date.now() - lastStatsFetchTimestamp < STATS_CACHE_TTL_MS || isCacheFresh(STATS_TS_KEY, STATS_CACHE_TTL_MS))) {
     return getLocalSiteStats();
   }
 
@@ -714,25 +844,17 @@ export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteS
     return inflightStatsPromise;
   }
 
+  // Mark checked BEFORE network call so errors never trigger retry storms
+  lastStatsFetchTimestamp = Date.now();
+  markCacheFetched(STATS_TS_KEY);
+
   const fetchPromise = (async (): Promise<SiteStats> => {
     try {
       const docRef = doc(db, 'settings', 'stats');
       const snapshot = await getDoc(docRef);
-      lastStatsFetchTimestamp = Date.now();
       if (snapshot.exists()) {
         const data = snapshot.data();
-        let totalViews = typeof data.totalViews === 'number' ? data.totalViews : 50;
-        
-        // If Firestore contains the old mock value (>= 1200), reset it to real count
-        if (totalViews >= 1200) {
-          totalViews = 50;
-          await setDoc(docRef, {
-            totalViews: 50,
-            lastViewAt: new Date().toISOString(),
-            resetFromMockAt: new Date().toISOString()
-          }, { merge: true });
-        }
-
+        const totalViews = typeof data.totalViews === 'number' ? (data.totalViews >= 1200 ? 50 : data.totalViews) : 50;
         const stats: SiteStats = {
           totalViews,
           lastViewAt: data.lastViewAt || new Date().toISOString(),
@@ -740,11 +862,6 @@ export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteS
         };
         setLocalSiteStats(stats);
         return stats;
-      } else {
-        const initial: SiteStats = { totalViews: 50, lastViewAt: new Date().toISOString() };
-        await setDoc(docRef, initial, { merge: true });
-        setLocalSiteStats(initial);
-        return initial;
       }
     } catch (err: any) {
       if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
@@ -768,65 +885,38 @@ export const getSiteStats = async (forceRefresh: boolean = false): Promise<SiteS
 };
 
 /**
- * Real-time listener for site view stats (read-only)
- * Delivers local cached value immediately (0ms) and updates as soon as Firestore syncs.
+ * Cached stats helper (NO permanent onSnapshot listener to avoid read-unit amplification).
  */
 export const subscribeToSiteStats = (callback: (stats: SiteStats) => void) => {
-  // Synchronously deliver local cached state right away so the UI displays immediately
+  let cancelled = false;
   try {
     const immediate = getLocalSiteStats();
     if (immediate && typeof immediate.totalViews === 'number') {
       callback(immediate);
     }
-  } catch {
-    // ignore
+  } catch {}
+
+  if (!isFirestoreQuotaExceeded()) {
+    getSiteStats(false).then((s) => {
+      if (!cancelled && s) callback(s);
+    }).catch(() => {});
   }
 
-  try {
-    const docRef = doc(db, 'settings', 'stats');
-    return onSnapshot(docRef, (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        let totalViews = typeof data.totalViews === 'number' ? data.totalViews : 50;
-        if (totalViews >= 1200) {
-          totalViews = 50;
-        }
-        const stats: SiteStats = {
-          totalViews,
-          lastViewAt: data.lastViewAt || new Date().toISOString(),
-          uniqueVisitors: totalViews,
-        };
-        setLocalSiteStats(stats);
-        callback(stats);
-      } else {
-        callback(getLocalSiteStats());
-      }
-    }, (error) => {
-      if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
-        setFirestoreQuotaExceeded(true);
-      } else if ((error as any)?.code !== 'unavailable') {
-        console.warn('Real-time stats snapshot error:', error);
-      }
-      callback(getLocalSiteStats());
-    });
-  } catch (err) {
-    console.warn('Failed to attach site stats onSnapshot:', err);
-    callback(getLocalSiteStats());
-    return () => {};
-  }
+  return () => {
+    cancelled = true;
+  };
 };
 
 /**
  * Registers a visit ONLY if this device has never been counted before.
- * Refreshing the page, reopening tabs, or clicking buttons will NEVER increment this!
+ * Uses atomic increment(1) WITHOUT reading the doc first (0 reads, 1 write).
  */
 export const registerDeviceVisitOnce = async (): Promise<number> => {
-  const deviceId = getOrCreateDeviceId();
+  getOrCreateDeviceId();
   const alreadyCounted = isCurrentDeviceAlreadyCounted();
+  const local = getLocalSiteStats();
 
-  // If this device was already counted on this browser, DO NOT increment or make network reads. Simply return current local stats.
-  if (alreadyCounted) {
-    const local = getLocalSiteStats();
+  if (alreadyCounted || isFirestoreQuotaExceeded()) {
     return local.totalViews;
   }
 
@@ -841,47 +931,21 @@ export const registerDeviceVisitOnce = async (): Promise<number> => {
   try {
     const docRef = doc(db, 'settings', 'stats');
     const nowIso = new Date().toISOString();
-    
-    // Check current stats
-    const checkSnap = await getDoc(docRef);
-    if (!checkSnap.exists()) {
-      // First device ever
-      await setDoc(docRef, {
-        totalViews: 1,
-        lastViewAt: nowIso,
-        firstDeviceAt: nowIso,
-      });
-      setLocalSiteStats({ totalViews: 1, lastViewAt: nowIso });
-      return 1;
-    }
-
-    const data = checkSnap.data();
-    let currentTotal = typeof data.totalViews === 'number' ? data.totalViews : 0;
-
-    if (currentTotal >= 1200) {
-      await setDoc(docRef, {
-        totalViews: 50,
-        lastViewAt: nowIso,
-        resetFromMockAt: nowIso
-      }, { merge: true });
-      setLocalSiteStats({ totalViews: 50, lastViewAt: nowIso });
-      return 50;
-    }
-
-    // Atomically increment for this genuinely new device
     await setDoc(docRef, {
       totalViews: increment(1),
       lastViewAt: nowIso,
     }, { merge: true });
 
-    const newTotal = currentTotal + 1;
+    const newTotal = (local.totalViews || 0) + 1;
     setLocalSiteStats({ totalViews: newTotal, lastViewAt: nowIso });
     return newTotal;
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+      setFirestoreQuotaExceeded(true);
+    }
     console.warn('Could not persist new device to Firestore:', err);
   }
 
-  const local = getLocalSiteStats();
   return local.totalViews;
 };
 
@@ -1008,17 +1072,17 @@ export const getLocalSitesInteressantes = (): SiteInteressante[] => {
 };
 
 export const setLocalSitesInteressantes = (items: SiteInteressante[]) => {
+  idbSet(SITES_INTERESSANTES_STORAGE_KEY, items).catch(() => {});
   try {
     localStorage.setItem(SITES_INTERESSANTES_STORAGE_KEY, JSON.stringify(items));
-  } catch (e) {
-    console.warn('Could not save sites_interessantes to localStorage:', e);
-  }
+  } catch {}
 };
 
 export const fetchSitesInteressantes = async (onlyActive = true, forceRefresh = false): Promise<SiteInteressante[]> => {
-  const local = getLocalSitesInteressantes();
+  const idbEntry = await idbGet<SiteInteressante[]>(SITES_INTERESSANTES_STORAGE_KEY);
+  const local = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalSitesInteressantes();
 
-  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_sites_ts', STATIC_CACHE_TTL_MS)) {
+  if (!forceRefresh && idbEntry && Array.isArray(idbEntry.value) && Date.now() - idbEntry.timestamp < STATIC_CACHE_TTL_MS) {
     return onlyActive ? local.filter(s => s.ativo) : local;
   }
 
@@ -1034,10 +1098,12 @@ export const fetchSitesInteressantes = async (onlyActive = true, forceRefresh = 
     const snapshot = await getDocs(q);
     const list: SiteInteressante[] = [];
     snapshot.forEach(docSnap => {
-      list.push({ id: docSnap.id, ...(docSnap.data() as any) });
+      const data = docSnap.data() as any;
+      list.push({ id: docSnap.id, ...data, favicon: data.favicon || getFaviconFromUrl(data.url || '') });
     });
-    // Sort by order ascending
     list.sort((a, b) => (a.ordem ?? 0) - (b.ordem ?? 0));
+    const meta = getStoredMeta();
+    await idbSet(SITES_INTERESSANTES_STORAGE_KEY, list, meta?.sitesV || Date.now());
     setLocalSitesInteressantes(list);
     markCacheFetched('olhares_sites_ts');
     return list;
@@ -1048,10 +1114,7 @@ export const fetchSitesInteressantes = async (onlyActive = true, forceRefresh = 
     if ((err as any)?.code !== 'unavailable') {
       console.warn('Could not fetch sites_interessantes from Firestore, using local cache:', err);
     }
-    if (onlyActive) {
-      return local.filter(s => s.ativo);
-    }
-    return local;
+    return onlyActive ? local.filter(s => s.ativo) : local;
   }
 };
 
@@ -1077,61 +1140,30 @@ export const subscribeToSitesInteressantes = (
   onlyActive = false,
   forceLive = false
 ): (() => void) => {
-  const local = getLocalSitesInteressantes();
-  const filteredLocal = onlyActive ? local.filter(s => s.ativo) : local;
+  let cancelled = false;
+  (async () => {
+    const idbEntry = await idbGet<SiteInteressante[]>(SITES_INTERESSANTES_STORAGE_KEY);
+    const cached = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalSitesInteressantes();
+    if (!cancelled && cached.length > 0) {
+      callback(onlyActive ? cached.filter(s => s.ativo) : cached);
+    }
+    if (isFirestoreQuotaExceeded()) return;
 
-  if (isFirestoreQuotaExceeded()) {
-    callback(filteredLocal);
-    return () => {};
-  }
-
-  if (!forceLive && local.length > 0 && isCacheFresh('olhares_sites_ts', STATIC_CACHE_TTL_MS)) {
-    callback(filteredLocal);
-    return () => {};
-  }
-
-  try {
-    const sitesRef = collection(db, 'sites_interessantes');
-    const q = onlyActive 
-      ? query(sitesRef, where('ativo', '==', true))
-      : query(sitesRef);
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list: SiteInteressante[] = [];
-        snapshot.forEach(docSnap => {
-          const data = docSnap.data() as any;
-          const url = data.url || '';
-          const favicon = data.favicon || getFaviconFromUrl(url);
-          list.push({ 
-            id: docSnap.id, 
-            ...data,
-            favicon,
-          });
-        });
-        list.sort((a, b) => (a.ordem ?? 0) - (b.ordem ?? 0));
-        setLocalSitesInteressantes(list);
-        markCacheFetched('olhares_sites_ts');
-        callback(list);
-      },
-      (error) => {
-        if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
-          setFirestoreQuotaExceeded(true);
-        } else if ((error as any)?.code !== 'unavailable') {
-          console.warn('Firestore onSnapshot error on sites_interessantes:', error);
-        }
-        const currentLocal = getLocalSitesInteressantes();
-        callback(onlyActive ? currentLocal.filter(s => s.ativo) : currentLocal);
+    let needsFetch = forceLive || !idbEntry || !Array.isArray(idbEntry.value);
+    if (!needsFetch) {
+      const meta = await fetchMetaVersions(false);
+      if (meta?.sitesV && idbEntry?.version && meta.sitesV <= idbEntry.version) return;
+      if (meta?.sitesV && (!idbEntry?.version || meta.sitesV > idbEntry.version)) {
+        needsFetch = true;
+      } else if (Date.now() - (idbEntry?.timestamp || 0) >= STATIC_CACHE_TTL_MS) {
+        needsFetch = true;
       }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('Could not establish real-time subscription for sites_interessantes:', err);
-    const currentLocal = getLocalSitesInteressantes();
-    callback(onlyActive ? currentLocal.filter(s => s.ativo) : currentLocal);
-    return () => {};
-  }
+    }
+    if (!needsFetch) return;
+    const fresh = await fetchSitesInteressantes(onlyActive, true);
+    if (!cancelled) callback(fresh);
+  })();
+  return () => { cancelled = true; };
 };
 
 export const saveSiteInteressanteToDb = async (site: Partial<SiteInteressante> & { id: string; titulo: string; url: string }): Promise<SiteInteressante> => {
@@ -1180,6 +1212,8 @@ export const saveSiteInteressanteToDb = async (site: Partial<SiteInteressante> &
     };
 
     await setDoc(docRef, firestorePayload, { merge: true });
+    await bumpMetaVersion('sitesV');
+    await idbSet(SITES_INTERESSANTES_STORAGE_KEY, local, getStoredMeta()?.sitesV || Date.now());
     console.log(`Site interessante ${finalSite.id} salvo com sucesso no Firestore.`);
   } catch (err) {
     console.warn('Could not save site_interessante to Firestore, kept local copy:', err);
@@ -1188,12 +1222,16 @@ export const saveSiteInteressanteToDb = async (site: Partial<SiteInteressante> &
 };
 
 export const deleteSiteInteressanteFromDb = async (id: string): Promise<boolean> => {
-  const local = getLocalSitesInteressantes().filter(s => s.id !== id);
+  const idbEntry = await idbGet<SiteInteressante[]>(SITES_INTERESSANTES_STORAGE_KEY);
+  const base = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalSitesInteressantes();
+  const local = base.filter(s => s.id !== id);
   setLocalSitesInteressantes(local);
 
   try {
     const docRef = doc(db, 'sites_interessantes', id);
     await deleteDoc(docRef);
+    await bumpMetaVersion('sitesV');
+    await idbSet(SITES_INTERESSANTES_STORAGE_KEY, local, getStoredMeta()?.sitesV || Date.now());
     console.log(`Site interessante ${id} excluído com sucesso do Firestore.`);
     return true;
   } catch (err) {
@@ -1240,18 +1278,18 @@ export const getLocalPremiosOlhares = (): PremioOlhares[] => {
 };
 
 export const setLocalPremiosOlhares = (items: PremioOlhares[]) => {
+  idbSet(PREMIOS_OLHARES_STORAGE_KEY, items).catch(() => {});
   try {
     localStorage.setItem(PREMIOS_OLHARES_STORAGE_KEY, JSON.stringify(items));
-  } catch (e) {
-    console.warn('Could not save premios_olhares to localStorage:', e);
-  }
+  } catch {}
 };
 
 export const fetchPremiosOlhares = async (forceRefresh = false): Promise<PremioOlhares[]> => {
-  const local = getLocalPremiosOlhares();
+  const idbEntry = await idbGet<PremioOlhares[]>(PREMIOS_OLHARES_STORAGE_KEY);
+  const local = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPremiosOlhares();
 
-  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_premios_ts', STATIC_CACHE_TTL_MS)) {
-    return local; // 0 reads
+  if (!forceRefresh && idbEntry && Array.isArray(idbEntry.value) && Date.now() - idbEntry.timestamp < STATIC_CACHE_TTL_MS) {
+    return local;
   }
 
   if (isFirestoreQuotaExceeded()) {
@@ -1261,31 +1299,26 @@ export const fetchPremiosOlhares = async (forceRefresh = false): Promise<PremioO
   try {
     const premiosRef = collection(db, 'premios_olhares');
     const snapshot = await getDocs(premiosRef);
+    const list: PremioOlhares[] = [];
+    snapshot.forEach((docSnap) => {
+      list.push({ id: docSnap.id, ...(docSnap.data() as any) });
+    });
 
-    if (!snapshot.empty) {
-      const list: PremioOlhares[] = [];
-      snapshot.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...(docSnap.data() as any) });
-      });
-
+    if (list.length > 0) {
       list.sort((a, b) => a.ordem - b.ordem);
+      const meta = getStoredMeta();
+      await idbSet(PREMIOS_OLHARES_STORAGE_KEY, list, meta?.premiosV || Date.now());
       setLocalPremiosOlhares(list);
       markCacheFetched('olhares_premios_ts');
       return list;
-    } else {
-      // Initialize 15 empty award slots in Firestore
-      const initial = createDefault15Premios();
-      for (const item of initial) {
-        try {
-          await setDoc(doc(db, 'premios_olhares', item.id), item);
-        } catch {
-          // ignore transient seed errors
-        }
-      }
-      setLocalPremiosOlhares(initial);
-      markCacheFetched('olhares_premios_ts');
-      return initial;
     }
+
+    // Do NOT auto-write 15 docs from public visitor reads! Return defaults locally.
+    const initial = createDefault15Premios();
+    const meta = getStoredMeta();
+    await idbSet(PREMIOS_OLHARES_STORAGE_KEY, initial, meta?.premiosV || Date.now());
+    markCacheFetched('olhares_premios_ts');
+    return initial;
   } catch (err: any) {
     if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
       setFirestoreQuotaExceeded(true);
@@ -1300,60 +1333,41 @@ export const subscribeToPremiosOlhares = (
   callback: (premios: PremioOlhares[]) => void,
   forceLive = false
 ): (() => void) => {
-  const local = getLocalPremiosOlhares();
+  let cancelled = false;
+  (async () => {
+    const idbEntry = await idbGet<PremioOlhares[]>(PREMIOS_OLHARES_STORAGE_KEY);
+    const cached = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPremiosOlhares();
+    if (!cancelled && cached.length > 0) callback(cached);
+    if (isFirestoreQuotaExceeded()) return;
 
-  if (isFirestoreQuotaExceeded()) {
-    callback(local);
-    return () => {};
-  }
-
-  if (!forceLive && local.length > 0 && isCacheFresh('olhares_premios_ts', STATIC_CACHE_TTL_MS)) {
-    callback(local);
-    return () => {};
-  }
-
-  try {
-    const premiosRef = collection(db, 'premios_olhares');
-    const unsubscribe = onSnapshot(
-      premiosRef,
-      (snapshot) => {
-        if (!snapshot.empty) {
-          const list: PremioOlhares[] = [];
-          snapshot.forEach((docSnap) => {
-            list.push({ id: docSnap.id, ...(docSnap.data() as any) });
-          });
-          list.sort((a, b) => a.ordem - b.ordem);
-          setLocalPremiosOlhares(list);
-          markCacheFetched('olhares_premios_ts');
-          callback(list);
-        } else {
-          callback(getLocalPremiosOlhares());
-        }
-      },
-      (error) => {
-        if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
-          setFirestoreQuotaExceeded(true);
-        } else if ((error as any)?.code !== 'unavailable') {
-          console.warn('Firestore onSnapshot error on premios_olhares:', error);
-        }
-        callback(getLocalPremiosOlhares());
+    let needsFetch = forceLive || !idbEntry || !Array.isArray(idbEntry.value);
+    if (!needsFetch) {
+      const meta = await fetchMetaVersions(false);
+      if (meta?.premiosV && idbEntry?.version && meta.premiosV <= idbEntry.version) return;
+      if (meta?.premiosV && (!idbEntry?.version || meta.premiosV > idbEntry.version)) {
+        needsFetch = true;
+      } else if (Date.now() - (idbEntry?.timestamp || 0) >= STATIC_CACHE_TTL_MS) {
+        needsFetch = true;
       }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('Could not establish subscription for premios_olhares:', err);
-    callback(getLocalPremiosOlhares());
-    return () => {};
-  }
+    }
+    if (!needsFetch) return;
+    const fresh = await fetchPremiosOlhares(true);
+    if (!cancelled) callback(fresh);
+  })();
+  return () => { cancelled = true; };
 };
 
 export const deletePremioOlharesFromDb = async (id: string): Promise<boolean> => {
   try {
-    const local = getLocalPremiosOlhares().filter(p => p.id !== id);
+    const idbEntry = await idbGet<PremioOlhares[]>(PREMIOS_OLHARES_STORAGE_KEY);
+    const base = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPremiosOlhares();
+    const local = base.filter(p => p.id !== id);
     setLocalPremiosOlhares(local);
 
     const docRef = doc(db, 'premios_olhares', id);
     await deleteDoc(docRef);
+    await bumpMetaVersion('premiosV');
+    await idbSet(PREMIOS_OLHARES_STORAGE_KEY, local, getStoredMeta()?.premiosV || Date.now());
     console.log(`Prêmio ${id} excluído com sucesso do Firestore.`);
     return true;
   } catch (err) {
@@ -1391,8 +1405,9 @@ export const savePremioOlharesToDb = async (premio: PremioOlhares): Promise<Prem
     atualizadoEm: new Date().toISOString(),
   };
 
-  // Update local cache
-  const local = getLocalPremiosOlhares();
+  // Update IndexedDB + localStorage cache
+  const idbEntry = await idbGet<PremioOlhares[]>(PREMIOS_OLHARES_STORAGE_KEY);
+  const local = [...((idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalPremiosOlhares())];
   const index = local.findIndex(p => p.id === finalPremio.id || p.ordem === finalPremio.ordem);
   if (index >= 0) {
     local[index] = finalPremio;
@@ -1402,7 +1417,7 @@ export const savePremioOlharesToDb = async (premio: PremioOlhares): Promise<Prem
   local.sort((a, b) => a.ordem - b.ordem);
   setLocalPremiosOlhares(local);
 
-  // Persist to Firestore
+  // Persist to Firestore + bump version doc
   try {
     const docRef = doc(db, 'premios_olhares', finalPremio.id);
     const firestorePayload: Record<string, any> = {
@@ -1418,6 +1433,8 @@ export const savePremioOlharesToDb = async (premio: PremioOlhares): Promise<Prem
       atualizadoEm: finalPremio.atualizadoEm,
     };
     await setDoc(docRef, firestorePayload, { merge: true });
+    await bumpMetaVersion('premiosV');
+    await idbSet(PREMIOS_OLHARES_STORAGE_KEY, local, getStoredMeta()?.premiosV || Date.now());
     console.log(`Prêmio ${finalPremio.id} salvo com sucesso no Firestore.`);
   } catch (err) {
     console.warn('Could not save premio to Firestore, kept local copy:', err);
@@ -1457,7 +1474,7 @@ export const saveAllPremiosOlharesToDb = async (premios: PremioOlhares[]): Promi
 
   setLocalPremiosOlhares(sanitized);
 
-  // Persist each in Firestore
+  // Persist each in Firestore + bump version doc once
   for (const item of sanitized) {
     try {
       const docRef = doc(db, 'premios_olhares', item.id);
@@ -1466,6 +1483,8 @@ export const saveAllPremiosOlharesToDb = async (premios: PremioOlhares[]): Promi
       console.warn(`Could not save premio ${item.id} to Firestore:`, err);
     }
   }
+  await bumpMetaVersion('premiosV');
+  await idbSet(PREMIOS_OLHARES_STORAGE_KEY, sanitized, getStoredMeta()?.premiosV || Date.now());
 
   return sanitized;
 };
@@ -1500,18 +1519,18 @@ export const getLocalCategorias = (): CategoriaItem[] => {
 };
 
 export const setLocalCategorias = (items: CategoriaItem[]) => {
+  idbSet(CATEGORIAS_STORAGE_KEY, items).catch(() => {});
   try {
     localStorage.setItem(CATEGORIAS_STORAGE_KEY, JSON.stringify(items));
-  } catch (e) {
-    console.warn('Could not save categorias to localStorage:', e);
-  }
+  } catch {}
 };
 
 export const fetchCategorias = async (forceRefresh = false): Promise<CategoriaItem[]> => {
-  const local = getLocalCategorias();
+  const idbEntry = await idbGet<CategoriaItem[]>(CATEGORIAS_STORAGE_KEY);
+  const local = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCategorias();
 
-  if (!forceRefresh && local.length > 0 && isCacheFresh('olhares_categorias_ts', STATIC_CACHE_TTL_MS)) {
-    return local; // 0 reads
+  if (!forceRefresh && idbEntry && Array.isArray(idbEntry.value) && Date.now() - idbEntry.timestamp < STATIC_CACHE_TTL_MS) {
+    return local;
   }
 
   if (isFirestoreQuotaExceeded()) {
@@ -1521,39 +1540,34 @@ export const fetchCategorias = async (forceRefresh = false): Promise<CategoriaIt
   try {
     const catRef = collection(db, 'categorias');
     const snapshot = await getDocs(catRef);
-
-    if (!snapshot.empty) {
-      const list: CategoriaItem[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        list.push({
-          id: docSnap.id,
-          nome: data.nome || docSnap.id,
-          descricao: data.descricao || '',
-          ordem: typeof data.ordem === 'number' ? data.ordem : 99,
-          criadoEm: data.criadoEm || '',
-          atualizadoEm: data.atualizadoEm || '',
-        });
+    const list: CategoriaItem[] = [];
+    snapshot.forEach((docSnap) => {
+      const data = docSnap.data();
+      list.push({
+        id: docSnap.id,
+        nome: data.nome || docSnap.id,
+        descricao: data.descricao || '',
+        ordem: typeof data.ordem === 'number' ? data.ordem : 99,
+        criadoEm: data.criadoEm || '',
+        atualizadoEm: data.atualizadoEm || '',
       });
+    });
 
+    if (list.length > 0) {
       list.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
+      const meta = getStoredMeta();
+      await idbSet(CATEGORIAS_STORAGE_KEY, list, meta?.categoriasV || Date.now());
       setLocalCategorias(list);
       markCacheFetched('olhares_categorias_ts');
       return list;
-    } else {
-      // Seed initial default categories into Firestore
-      const initial = CATEGORIAS_PADRAO_ITEMS;
-      for (const item of initial) {
-        try {
-          await setDoc(doc(db, 'categorias', item.id), item);
-        } catch {
-          // ignore transient seed error
-        }
-      }
-      setLocalCategorias(initial);
-      markCacheFetched('olhares_categorias_ts');
-      return initial;
     }
+
+    // Never auto-write default categories from public visitor reads
+    const initial = CATEGORIAS_PADRAO_ITEMS;
+    const meta = getStoredMeta();
+    await idbSet(CATEGORIAS_STORAGE_KEY, initial, meta?.categoriasV || Date.now());
+    markCacheFetched('olhares_categorias_ts');
+    return initial;
   } catch (err: any) {
     if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
       setFirestoreQuotaExceeded(true);
@@ -1567,60 +1581,28 @@ export const subscribeToCategorias = (
   callback: (categorias: CategoriaItem[]) => void,
   forceLive = false
 ): (() => void) => {
-  const local = getLocalCategorias();
+  let cancelled = false;
+  (async () => {
+    const idbEntry = await idbGet<CategoriaItem[]>(CATEGORIAS_STORAGE_KEY);
+    const cached = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCategorias();
+    if (!cancelled && cached.length > 0) callback(cached);
+    if (isFirestoreQuotaExceeded()) return;
 
-  if (isFirestoreQuotaExceeded()) {
-    callback(local);
-    return () => {};
-  }
-
-  if (!forceLive && local.length > 0 && isCacheFresh('olhares_categorias_ts', STATIC_CACHE_TTL_MS)) {
-    callback(local);
-    return () => {};
-  }
-
-  try {
-    const catRef = collection(db, 'categorias');
-    const unsubscribe = onSnapshot(
-      catRef,
-      (snapshot) => {
-        if (!snapshot.empty) {
-          const list: CategoriaItem[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            list.push({
-              id: docSnap.id,
-              nome: data.nome || docSnap.id,
-              descricao: data.descricao || '',
-              ordem: typeof data.ordem === 'number' ? data.ordem : 99,
-              criadoEm: data.criadoEm || '',
-              atualizadoEm: data.atualizadoEm || '',
-            });
-          });
-          list.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
-          setLocalCategorias(list);
-          markCacheFetched('olhares_categorias_ts');
-          callback(list);
-        } else {
-          // Fallback or seed
-          fetchCategorias().then(items => callback(items));
-        }
-      },
-      (error) => {
-        if ((error as any)?.code === 'resource-exhausted' || (error as any)?.message?.includes('Quota exceeded')) {
-          setFirestoreQuotaExceeded(true);
-        } else if ((error as any)?.code !== 'unavailable') {
-          console.warn('Firestore onSnapshot error on categorias:', error);
-        }
-        callback(getLocalCategorias());
+    let needsFetch = forceLive || !idbEntry || !Array.isArray(idbEntry.value);
+    if (!needsFetch) {
+      const meta = await fetchMetaVersions(false);
+      if (meta?.categoriasV && idbEntry?.version && meta.categoriasV <= idbEntry.version) return;
+      if (meta?.categoriasV && (!idbEntry?.version || meta.categoriasV > idbEntry.version)) {
+        needsFetch = true;
+      } else if (Date.now() - (idbEntry?.timestamp || 0) >= STATIC_CACHE_TTL_MS) {
+        needsFetch = true;
       }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.warn('Could not establish subscription for categorias:', err);
-    callback(getLocalCategorias());
-    return () => {};
-  }
+    }
+    if (!needsFetch) return;
+    const fresh = await fetchCategorias(true);
+    if (!cancelled) callback(fresh);
+  })();
+  return () => { cancelled = true; };
 };
 
 export const saveCategoriaToDb = async (cat: Partial<CategoriaItem> & { nome: string }): Promise<CategoriaItem> => {
@@ -1636,8 +1618,9 @@ export const saveCategoriaToDb = async (cat: Partial<CategoriaItem> & { nome: st
     atualizadoEm: new Date().toISOString(),
   };
 
-  // Update local cache
-  const local = getLocalCategorias();
+  // Update IndexedDB + localStorage cache
+  const idbEntry = await idbGet<CategoriaItem[]>(CATEGORIAS_STORAGE_KEY);
+  const local = [...((idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCategorias())];
   const existingIdx = local.findIndex(c => c.id === finalCat.id || c.nome.toLowerCase() === finalCat.nome.toLowerCase());
   if (existingIdx >= 0) {
     local[existingIdx] = finalCat;
@@ -1647,10 +1630,12 @@ export const saveCategoriaToDb = async (cat: Partial<CategoriaItem> & { nome: st
   local.sort((a, b) => (a.ordem ?? 99) - (b.ordem ?? 99));
   setLocalCategorias(local);
 
-  // Persist to Firestore
+  // Persist to Firestore + bump version doc
   try {
     const docRef = doc(db, 'categorias', finalCat.id);
     await setDoc(docRef, finalCat, { merge: true });
+    await bumpMetaVersion('categoriasV');
+    await idbSet(CATEGORIAS_STORAGE_KEY, local, getStoredMeta()?.categoriasV || Date.now());
     console.log(`Categoria ${finalCat.id} salva com sucesso no Firestore.`);
   } catch (err) {
     console.warn('Could not save categoria to Firestore, kept local copy:', err);
@@ -1660,12 +1645,16 @@ export const saveCategoriaToDb = async (cat: Partial<CategoriaItem> & { nome: st
 };
 
 export const deleteCategoriaFromDb = async (id: string): Promise<boolean> => {
-  const local = getLocalCategorias().filter(c => c.id !== id);
+  const idbEntry = await idbGet<CategoriaItem[]>(CATEGORIAS_STORAGE_KEY);
+  const base = (idbEntry?.value && Array.isArray(idbEntry.value)) ? idbEntry.value : getLocalCategorias();
+  const local = base.filter(c => c.id !== id);
   setLocalCategorias(local);
 
   try {
     const docRef = doc(db, 'categorias', id);
     await deleteDoc(docRef);
+    await bumpMetaVersion('categoriasV');
+    await idbSet(CATEGORIAS_STORAGE_KEY, local, getStoredMeta()?.categoriasV || Date.now());
     console.log(`Categoria ${id} excluída com sucesso do Firestore.`);
     return true;
   } catch (err) {
